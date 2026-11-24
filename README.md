@@ -1,0 +1,68 @@
+# Vanora TUI SDK
+
+`vanora-tui-sdk` provides a terminal session, a Ratatui renderer, frame pacing,
+and a panel toolkit for Rust terminal applications. It depends on Ratatui and
+Crossterm for terminal rendering and input and on Tokio for event delivery.
+Add the crate as a Cargo path or Git dependency. Run the commands below from
+the SDK checkout.
+
+## Vanora plugin development
+
+Vanora hosts a JavaScript frontend API for slash commands and interactive panels.
+The [plugin guide](plugins/README.md) covers the manifest, registration, callbacks,
+and the example package. The API contract lives in
+[`plugins/tui-v1.d.ts`](plugins/tui-v1.d.ts).
+
+## Run the log viewer
+
+```sh
+cargo run --locked --example log_viewer
+cargo run --locked --example log_viewer -- --regular /path/to/app.log
+cargo tree --locked --edges normal --depth 1
+```
+
+The example opens sample entries when given no path and loads a UTF-8 file
+asynchronously when given a path. Type to filter the entries. Tab moves between
+the filter and results. Use the arrow keys to select an entry and Enter to open
+it. Esc returns from the entry or exits from the results.
+
+The SDK depends on general-purpose Rust crates.
+
+## Run a UI
+
+- Enter a `TerminalSession` with `TerminalOptions`. `ScreenMode::Fullscreen` uses
+  the alternate screen and mouse reporting. `ScreenMode::Regular` uses the main
+  screen, where the terminal owns native selection and scrollback.
+- Build a `TerminalRuntime` and `TerminalEvents` for the session. Apply batches
+  from `TerminalEvents::drain` and wait on `TerminalEvents::notified` alongside
+  application events and the next `FrameClock` deadline. A dirty frame is eligible
+  at most once every 16 ms.
+- Render with `TerminalRuntime::draw`. Its callback gets a normal Ratatui frame,
+  regardless of which screen owns the output. The runtime serializes writes with
+  session restoration and sends any fullscreen output that must follow the frame
+  under the same terminal lock. Provide `()` for the effects state when the app
+  has no terminal-specific cleanup. Dropping a session restores terminal modes.
+  Continuous applications can use `TerminationSignal` to restore on common OS
+  termination signals.
+- With a `Panel`, compose styled `Widget::text`, rows, columns, single-line
+  inputs, lists, vertical scroll regions, and centered popups. Text follows the
+  supplied Ratatui lines, with clipping at the widget boundary. Containers
+  distribute remaining cells across their flexible children. Use
+  `Widget::length` for fixed dimensions on the container axis.
+- Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
+  cycle focus. The focused control interprets editing and navigation, and the
+  panel emits semantic change, selection, submit, and cancel events.
+  `Panel::draw` records the clipped geometry that subsequent mouse events and
+  scroll bounds use. Schedule a redraw for terminal events even when there is no
+  semantic event, since moving focus, the cursor, or the viewport changes the
+  frame.
+- Assign stable, unique, non-empty IDs to interactive widgets. `Panel::replace`
+  keeps focus, input cursors, scroll state, and component mounts where IDs and
+  kinds stay present. The new specification supplies the current input values
+  and list selections. Retain those values in application state when applying
+  semantic events.
+- For asynchronous work, capture `Panel::address(id)` or `Panel::root_address()`
+  when it starts, and send that address back with the result. `Panel::deliver`
+  accepts only results for a matching mount. Dropping a panel or unmounting a
+  component invalidates its addresses. The app owns the task and may cancel it
+  when the component closes.

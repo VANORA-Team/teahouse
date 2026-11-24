@@ -1,0 +1,839 @@
+//! Terminal lifecycle, rendering, and event acquisition.
+
+use std::{
+    collections::VecDeque,
+    env,
+    io::{self, Write},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind,
+    },
+    execute,
+    style::{Print, ResetColor},
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::{CrosstermBackend, TestBackend},
+    layout::Rect,
+};
+
+use crate::main_screen::{MainScreenRenderer, buffer_to_lines};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScreenMode {
+    Regular,
+    #[default]
+    Fullscreen,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalOptions {
+    pub mode: ScreenMode,
+    pub show_hardware_cursor: bool,
+    pub clear_on_shrink: bool,
+}
+
+/// Application-owned terminal effects that must be cleared before handing the terminal back.
+pub trait TerminalEffects: Send {
+    fn clear(&mut self) -> Vec<String>;
+}
+
+impl TerminalEffects for () {
+    fn clear(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub struct TerminalSession<E: TerminalEffects = ()> {
+    terminal_io: TerminalIo<E>,
+}
+
+pub struct TerminalIo<E: TerminalEffects = ()>(Arc<Mutex<TerminalState<E>>>);
+
+impl<E: TerminalEffects> Clone for TerminalIo<E> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+struct TerminalState<E> {
+    pub restored: bool,
+    pub tui_mode: ScreenMode,
+    /// Row history for `tuiMode=regular`; unused in fullscreen mode.
+    pub main_screen: MainScreenRenderer,
+    pub terminal_focused: bool,
+    pub keyboard_enhancement_pushed: bool,
+    pub modify_other_keys_active: bool,
+    // Bumped whenever the alternate screen is entered or left, so the frame
+    // loop knows the terminal no longer shows the previous frame.
+    pub generation: u64,
+    // The OSC 7501 status, window title, and OSC 9;4 progress the terminal was
+    // told last. They outlive the alternate screen, so the session clears and
+    // re-reports them.
+    effects: E,
+    clear_on_shrink: bool,
+}
+
+impl<E: TerminalEffects> TerminalIo<E> {
+    fn lock(&self) -> MutexGuard<'_, TerminalState<E>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    pub fn tui_mode(&self) -> ScreenMode {
+        self.lock().tui_mode
+    }
+
+    pub fn is_terminal_focused(&self) -> bool {
+        self.lock().terminal_focused
+    }
+
+    pub fn set_terminal_focused(&self, focused: bool) {
+        self.lock().terminal_focused = focused;
+    }
+
+    pub fn set_clear_on_shrink(&self, enabled: bool) {
+        self.lock().clear_on_shrink = enabled;
+    }
+
+    pub fn restore(&self) {
+        let mut state = self.lock();
+        if !state.restored {
+            state.restored = true;
+            let program_status = state.effects.clear();
+            if state.tui_mode == ScreenMode::Regular {
+                // Leave the shell prompt below the last main-screen frame. The
+                // frame itself stays on screen and in scrollback.
+                let finish = state.main_screen.finish();
+                if !finish.is_empty() {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(finish.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
+            restore_terminal(
+                state.tui_mode,
+                state.keyboard_enhancement_pushed,
+                state.modify_other_keys_active,
+                &program_status,
+            );
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
+}
+
+/// The mouse tracking modes fullscreen leaves on after crossterm's `EnableMouseCapture` outside a
+/// terminal multiplexer: all-motion tracking (1003) reports every pointer move, which the hover
+/// needs, while button-event tracking (1002) still reports drags and the wheel.
+#[cfg(any(unix, test))]
+const MOUSE_TRACKING_ALL_MOTION: &str = "\x1b[?1003h\x1b[?1002h";
+
+/// The modes inside a terminal multiplexer, which forwards pointer reports to its own panes: button
+/// drags and the wheel stay, and all-motion tracking stays off so pointing the mouse reports
+/// nothing.
+#[cfg(any(unix, test))]
+const MOUSE_TRACKING_BUTTON_MOTION: &str = "\x1b[?1003l\x1b[?1002h";
+
+/// The exit sequence that turns all-motion tracking off again before `DisableMouseCapture` drops
+/// the remaining mouse modes.
+#[cfg(any(unix, test))]
+pub const MOUSE_TRACKING_OFF: &str = "\x1b[?1003l";
+
+/// The mouse tracking sequence fullscreen writes after crossterm's `EnableMouseCapture`.
+///
+/// A bare terminal reports every pointer move (1003), which the scrollbar hover follows. Pi keeps
+/// 1002 only under `tmux`, `zellij`, and `screen`, where every report is forwarded through the
+/// multiplexer; this mirrors that choice.
+#[cfg(any(unix, test))]
+pub fn mouse_tracking_sequence(tmux: bool, zellij: bool, sty: bool, term: &str) -> &'static str {
+    let multiplexed =
+        tmux || zellij || sty || term.starts_with("tmux") || term.starts_with("screen");
+    if multiplexed {
+        MOUSE_TRACKING_BUTTON_MOTION
+    } else {
+        MOUSE_TRACKING_ALL_MOTION
+    }
+}
+
+#[cfg(unix)]
+fn terminal_mouse_tracking_sequence() -> &'static str {
+    mouse_tracking_sequence(
+        env::var_os("TMUX").is_some(),
+        env::var_os("ZELLIJ").is_some(),
+        env::var_os("STY").is_some(),
+        &env::var("TERM").unwrap_or_default().to_ascii_lowercase(),
+    )
+}
+
+impl<E: TerminalEffects> TerminalSession<E> {
+    pub fn enter(options: TerminalOptions, effects: E) -> Result<Self> {
+        terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        let session = Self {
+            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
+                tui_mode: options.mode,
+                main_screen: MainScreenRenderer::default(),
+                restored: false,
+                terminal_focused: false,
+                keyboard_enhancement_pushed: false,
+                modify_other_keys_active: false,
+                generation: 0,
+                effects,
+                clear_on_shrink: options.clear_on_shrink,
+            }))),
+        };
+        if let Err(error) = session.enter_modes(options.show_hardware_cursor) {
+            session.terminal_io.restore();
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    pub fn reenter(&self, show_hardware_cursor: bool) -> Result<()> {
+        terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        if let Err(error) = self.enter_modes(show_hardware_cursor) {
+            self.terminal_io.restore();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn enter_modes(&self, show_hardware_cursor: bool) -> Result<()> {
+        let mut stdout = io::stdout();
+        #[cfg(unix)]
+        let mut keyboard_enhancement_pushed = false;
+        #[cfg(not(unix))]
+        let keyboard_enhancement_pushed = false;
+        #[cfg(unix)]
+        let mut modify_other_keys_active = false;
+        #[cfg(not(unix))]
+        let modify_other_keys_active = false;
+        // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
+        // Without it, a multi-line clipboard paste can arrive as ordinary keys,
+        // where Enter would submit the prompt one line at a time.
+        let tui_mode = self.terminal_io.tui_mode();
+        // The main screen keeps scrollback, so regular mode never enters the
+        // alternate screen and never captures the mouse; the terminal's own
+        // wheel scrolling moves the scrollback instead. It always hides the
+        // hardware cursor because `draw` paints the fake cursor into the frame.
+        let enter_result = if tui_mode == ScreenMode::Regular {
+            execute!(stdout, Hide, EnableBracketedPaste, Print("\x1b[?1004h"))
+        } else {
+            match show_hardware_cursor {
+                true => {
+                    execute!(
+                        stdout,
+                        EnterAlternateScreen,
+                        EnableBracketedPaste,
+                        EnableMouseCapture,
+                        Print("\x1b[?1004h")
+                    )
+                }
+                false => {
+                    execute!(
+                        stdout,
+                        EnterAlternateScreen,
+                        Hide,
+                        EnableBracketedPaste,
+                        EnableMouseCapture,
+                        Print("\x1b[?1004h")
+                    )
+                }
+            }
+        };
+        if let Err(error) = enter_result {
+            restore_terminal(
+                tui_mode,
+                keyboard_enhancement_pushed,
+                modify_other_keys_active,
+                &[],
+            );
+            return Err(error).context("enter alternate screen");
+        }
+        #[cfg(unix)]
+        {
+            // Keep Shift modifiers intact for existing TUI key bindings while
+            // requesting unambiguous keys and press/repeat/release event kinds.
+            // Kitty terminals ignore unsupported progressive-enhancement flags.
+            if let Err(error) = execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
+            ) {
+                restore_terminal(tui_mode, false, modify_other_keys_active, &[]);
+                return Err(error).context("enable enhanced terminal keyboard input");
+            }
+            keyboard_enhancement_pushed = true;
+            // Crossterm's query uses the same Kitty flags reply + DA sentinel as
+            // Pi, while retaining unrelated input events in its event reader.
+            // Query after pushing so a supported terminal reports the active
+            // flags. Fall back to xterm modifyOtherKeys only when the query
+            // confirms Kitty is unsupported; a timeout leaves input mode alone.
+            if matches!(terminal::supports_keyboard_enhancement(), Ok(false)) {
+                if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
+                    restore_terminal(tui_mode, keyboard_enhancement_pushed, false, &[]);
+                    return Err(error).context("enable modifyOtherKeys fallback");
+                }
+                modify_other_keys_active = true;
+            }
+        }
+        #[cfg(unix)]
+        // EnableMouseCapture turns on normal tracking (1000), button-event tracking (1002) and
+        // all-motion tracking (1003). Fullscreen keeps drag and wheel reports and adds every
+        // pointer move outside a multiplexer, which is what the scrollbar hover reads; inside one
+        // the tracking stops at button drags, because a multiplexer forwards each report to its
+        // own panes. Main-screen mode leaves the mouse to the terminal so its wheel and selection
+        // operate on the scrollback.
+        if tui_mode == ScreenMode::Fullscreen
+            && let Err(error) = execute!(stdout, Print(terminal_mouse_tracking_sequence()))
+        {
+            restore_terminal(
+                tui_mode,
+                keyboard_enhancement_pushed,
+                modify_other_keys_active,
+                &[],
+            );
+            return Err(error).context("enable pointer-motion tracking for the scrollbar hover");
+        }
+        let mut state = self.terminal_io.lock();
+        state.restored = false;
+        state.terminal_focused = true;
+        state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
+        state.modify_other_keys_active = modify_other_keys_active;
+        state.generation = state.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn terminal_io(&self) -> TerminalIo<E> {
+        self.terminal_io.clone()
+    }
+}
+
+impl<E: TerminalEffects> Drop for TerminalSession<E> {
+    fn drop(&mut self) {
+        self.terminal_io.restore();
+    }
+}
+
+fn restore_terminal(
+    tui_mode: ScreenMode,
+    _keyboard_enhancement_pushed: bool,
+    modify_other_keys_active: bool,
+    program_status: &[String],
+) {
+    let mut stdout = io::stdout();
+    // Restore each terminal mode independently so one failed escape write does
+    // not prevent the remaining best-effort cleanup actions.
+    // The program status and title are terminal state rather than screen content,
+    // so they are cleared here: leaving them behind would keep a stale "working"
+    // marker in the tab and tmux titles after the TUI is gone.
+    for sequence in program_status {
+        let _ = write!(stdout, "{sequence}");
+    }
+    let _ = write!(stdout, "\x1b[?1004l");
+    let _ = execute!(stdout, DisableBracketedPaste);
+    if tui_mode == ScreenMode::Fullscreen {
+        // `DisableMouseCapture` already turns 1003 off; writing it first keeps the terminal from
+        // reporting every pointer move even if the remaining mouse modes outlive a failed restore.
+        #[cfg(unix)]
+        let _ = execute!(stdout, Print(MOUSE_TRACKING_OFF));
+        let _ = execute!(stdout, DisableMouseCapture);
+    }
+    #[cfg(unix)]
+    if _keyboard_enhancement_pushed {
+        // Pop before leaving the alternate screen; Kitty stores these flags
+        // per screen and this preserves the terminal's previous state.
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    if modify_other_keys_active {
+        let _ = execute!(stdout, Print("\x1b[>4;0m"));
+    }
+    let _ = execute!(stdout, ResetColor);
+    let _ = execute!(stdout, Show);
+    if tui_mode == ScreenMode::Fullscreen {
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+    let _ = stdout.flush();
+    let _ = terminal::disable_raw_mode();
+}
+
+pub struct TerminationSignal {
+    #[cfg(unix)]
+    pub interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    pub terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    pub hangup: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    pub quit: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    pub ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    pub ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    pub ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    pub ctrl_logoff: tokio::signal::windows::CtrlLogoff,
+    #[cfg(windows)]
+    pub ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+impl TerminationSignal {
+    pub fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                interrupt:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                        .context("listen for SIGINT")?,
+                terminate:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .context("listen for SIGTERM")?,
+                hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    .context("listen for SIGHUP")?,
+                quit: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())
+                    .context("listen for SIGQUIT")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                Ok(Self {
+                    ctrl_c: tokio::signal::windows::ctrl_c().context("listen for Ctrl+C")?,
+                    ctrl_break: tokio::signal::windows::ctrl_break()
+                        .context("listen for Ctrl+Break")?,
+                    ctrl_close: tokio::signal::windows::ctrl_close()
+                        .context("listen for console close")?,
+                    ctrl_logoff: tokio::signal::windows::ctrl_logoff()
+                        .context("listen for logoff")?,
+                    ctrl_shutdown: tokio::signal::windows::ctrl_shutdown()
+                        .context("listen for system shutdown")?,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Self {})
+            }
+        }
+    }
+
+    pub async fn wait(mut self) -> Result<i32> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => Ok(130),
+                _ = self.terminate.recv() => Ok(143),
+                _ = self.hangup.recv() => Ok(129),
+                _ = self.quit.recv() => Ok(131),
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = self.ctrl_c.recv() => Ok(130),
+                _ = self.ctrl_break.recv() => Ok(131),
+                _ = self.ctrl_close.recv() => Ok(1),
+                _ = self.ctrl_logoff.recv() => Ok(1),
+                _ = self.ctrl_shutdown.recv() => Ok(1),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            tokio::signal::ctrl_c()
+                .await
+                .context("listen for Ctrl+C")
+                .map(|()| 130)
+        }
+    }
+}
+
+/// The terminal events one loop iteration applies.
+///
+/// The startup palette bytes come first, then whatever a handler put back, then the events the
+/// terminal already delivered. A key burst is drained as one batch so the loop applies the keys
+/// that arrived before it paints once: pi reads a block of stdin and renders the result, and a
+/// slow paint must not leave keys waiting in the tty after the user released the key. A pointer
+/// drag is folded into its newest sample because the handlers place the pointer by position, and
+/// a run of resizes into the last size for the same reason.
+pub fn drain_terminal_events(
+    deferred: &mut VecDeque<Event>,
+    pending_input: &mut VecDeque<u8>,
+    terminal_rx: &std::sync::mpsc::Receiver<Event>,
+) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    while let Some(event) = pending_input_event(pending_input) {
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key || events.len() >= MAX_DRAINED_KEY_EVENTS {
+            return Ok(events);
+        }
+    }
+    while let Some(event) = deferred.pop_front() {
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key || events.len() >= MAX_DRAINED_KEY_EVENTS {
+            return Ok(events);
+        }
+    }
+    while events.len() < MAX_DRAINED_KEY_EVENTS {
+        let Ok(event) = terminal_rx.try_recv() else {
+            break;
+        };
+        // A pointer that reports every cell would otherwise queue one frame per sample: a drag
+        // would trail the pointer and keep moving after the button is released. The handlers
+        // place the pointer by position, so only the newest sample is worth painting. A window
+        // being resized reports every size it passes through, and each one lays the whole
+        // transcript out again at its width, so only the size the terminal ends on is applied.
+        if is_pointer_motion(&event) || matches!(event, Event::Resize(..)) {
+            let mut latest = event;
+            for _ in 0..MAX_COALESCED_EVENTS {
+                let Ok(pending) = terminal_rx.try_recv() else {
+                    break;
+                };
+                match coalesce_repeated_event(&latest, pending) {
+                    Ok(newest) => latest = newest,
+                    Err(queued_event) => {
+                        deferred.push_front(queued_event);
+                        break;
+                    }
+                }
+            }
+            events.push(latest);
+            break;
+        }
+        let key = is_key_press(&event);
+        events.push(event);
+        if !key {
+            break;
+        }
+    }
+    Ok(events)
+}
+
+/// The most key presses one loop iteration applies before it paints.
+pub const MAX_DRAINED_KEY_EVENTS: usize = 64;
+
+/// Whether `event` is a key the prompt or a picker applies.
+fn is_key_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key) if matches!(key.kind, crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat)
+    )
+}
+
+/// The most motion samples or resizes one loop iteration folds into a single paint.
+const MAX_COALESCED_EVENTS: usize = 256;
+
+/// Whether `event` moves the pointer without changing the buttons or the wheel.
+fn is_pointer_motion(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
+            )
+    )
+}
+
+/// Folds one waiting event into a batch of pointer motion or of resizes.
+///
+/// The newest motion sample replaces the one the batch kept, so a drag that reported ten cells
+/// ends on the tenth, and the newest size replaces an older one. Any other event ends the batch and
+/// goes back to the caller, which queues it for the next iteration: a press, a release, a key, or a
+/// wheel step all change something the dropped samples could not.
+fn coalesce_repeated_event(latest: &Event, pending: Event) -> std::result::Result<Event, Event> {
+    let same_kind = if is_pointer_motion(latest) {
+        is_pointer_motion(&pending)
+    } else {
+        matches!(latest, Event::Resize(..)) && matches!(pending, Event::Resize(..))
+    };
+    if same_kind { Ok(pending) } else { Err(pending) }
+}
+
+/// Turn bytes cached by the startup palette query back into the keys they
+/// encode, so a key pressed while the terminal answered is not swallowed.
+fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
+    let first = *pending.front()?;
+    let key = match first {
+        b'\r' | b'\n' => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        }
+        b'\t' => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+        }
+        0x7f => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        }
+        0x1b => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        }
+        0x00 => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+        }
+        0x01..=0x1a => {
+            pending.pop_front();
+            KeyEvent::new(
+                KeyCode::Char(char::from(b'a' + first - 1)),
+                KeyModifiers::CONTROL,
+            )
+        }
+        0x1c..=0x1f => {
+            pending.pop_front();
+            KeyEvent::new(
+                KeyCode::Char(char::from(b'4' + first - 0x1c)),
+                KeyModifiers::CONTROL,
+            )
+        }
+        _ => {
+            let width = utf8_char_width(first);
+            if pending.len() < width {
+                pending.clear();
+                return Some(Event::Key(KeyEvent::new(
+                    KeyCode::Char('\u{FFFD}'),
+                    KeyModifiers::NONE,
+                )));
+            }
+            let bytes = pending.iter().copied().take(width).collect::<Vec<_>>();
+            let decoded = std::str::from_utf8(&bytes).ok();
+            for _ in 0..width {
+                pending.pop_front();
+            }
+            let character = decoded
+                .and_then(|text| text.chars().next())
+                .unwrap_or('\u{FFFD}');
+            let modifiers = if character.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            KeyEvent::new(KeyCode::Char(character), modifiers)
+        }
+    };
+    Some(Event::Key(key))
+}
+
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (0xc0..=0xdf).contains(&first) {
+        2
+    } else if (0xe0..=0xef).contains(&first) {
+        3
+    } else if (0xf0..=0xf7).contains(&first) {
+        4
+    } else {
+        1
+    }
+}
+
+// Buffer a whole fullscreen frame so a large repaint does not reach the terminal in 1 KiB writes.
+const FRAME_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+enum Screen {
+    Regular(Option<Terminal<TestBackend>>),
+    Fullscreen(Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>),
+}
+
+/// Renders the same Ratatui frame to either screen while holding the terminal lease.
+pub struct TerminalRuntime {
+    screen: Screen,
+    generation: u64,
+}
+
+impl TerminalRuntime {
+    pub fn new<E: TerminalEffects>(io: &TerminalIo<E>) -> Result<Self> {
+        let screen = match io.tui_mode() {
+            ScreenMode::Regular => Screen::Regular(None),
+            ScreenMode::Fullscreen => Screen::Fullscreen(
+                Terminal::new(CrosstermBackend::new(std::io::BufWriter::with_capacity(
+                    FRAME_WRITE_BUFFER_BYTES,
+                    std::io::stdout(),
+                )))
+                .context("create terminal")?,
+            ),
+        };
+        Ok(Self {
+            screen,
+            generation: io.generation(),
+        })
+    }
+
+    /// Returns `None` if the terminal has been restored while the application was working.
+    pub fn draw<E: TerminalEffects, T>(
+        &mut self,
+        terminal: &TerminalIo<E>,
+        size: (u16, u16),
+        before: impl FnOnce(&mut E) -> Vec<String>,
+        render: impl FnOnce(&mut Frame<'_>) -> T,
+        after_fullscreen: impl FnOnce(&T) -> Vec<u8>,
+    ) -> Result<Option<T>> {
+        let mut state = terminal.lock();
+        if state.restored {
+            return Ok(None);
+        }
+        let mut stdout = io::stdout();
+        let effects = before(&mut state.effects);
+        if !effects.is_empty() {
+            for sequence in effects {
+                stdout
+                    .write_all(sequence.as_bytes())
+                    .context("write terminal effects")?;
+            }
+            stdout.flush().context("flush terminal effects")?;
+        }
+        let (width, height) = (size.0.max(1), size.1.max(1));
+        if self.generation != state.generation {
+            self.generation = state.generation;
+            match &mut self.screen {
+                Screen::Regular(buffer) => {
+                    *buffer = None;
+                    state.main_screen.reset();
+                }
+                Screen::Fullscreen(terminal) => {
+                    terminal
+                        .resize(Rect::new(0, 0, width, height))
+                        .context("reset terminal after re-enter")?;
+                }
+            }
+        }
+        let mut result = None;
+        let paint = |frame: &mut Frame<'_>| result = Some(render(frame));
+        match &mut self.screen {
+            Screen::Regular(buffer) => {
+                if buffer.as_ref().is_none_or(|terminal| {
+                    let area = terminal.backend().buffer().area();
+                    (area.width, area.height) != (width, height)
+                }) {
+                    *buffer = Some(
+                        Terminal::new(TestBackend::new(width, height))
+                            .context("create main-screen terminal")?,
+                    );
+                }
+                let terminal = buffer.as_mut().expect("initialized offscreen buffer");
+                terminal.draw(paint).context("draw main-screen frame")?;
+                let lines = buffer_to_lines(terminal.backend().buffer());
+                let clear_on_shrink = state.clear_on_shrink;
+                state.main_screen.set_clear_on_shrink(clear_on_shrink);
+                let output = state.main_screen.render(lines, width.into(), height.into());
+                if !output.is_empty() {
+                    stdout
+                        .write_all(output.as_bytes())
+                        .context("write main-screen frame")?;
+                    stdout.flush().context("flush main-screen frame")?;
+                }
+            }
+            Screen::Fullscreen(terminal) => {
+                crossterm::queue!(terminal.backend_mut(), terminal::BeginSynchronizedUpdate)
+                    .context("begin synchronized frame")?;
+                let drawn = terminal.draw(paint).map(|_| ());
+                let end = execute!(terminal.backend_mut(), terminal::EndSynchronizedUpdate);
+                drawn.context("draw fullscreen frame")?;
+                end.context("end synchronized frame")?;
+                if let Some(frame_result) = result.as_ref() {
+                    let bytes = after_fullscreen(frame_result);
+                    if !bytes.is_empty() {
+                        stdout.write_all(&bytes).context("write frame effects")?;
+                        stdout.flush().context("flush frame effects")?;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// The terminal reader wakes the application without polling its render loop.
+pub struct TerminalEvents {
+    deferred: VecDeque<Event>,
+    pending_input: VecDeque<u8>,
+    rx: std::sync::mpsc::Receiver<Event>,
+    wake: tokio::sync::mpsc::UnboundedReceiver<()>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl TerminalEvents {
+    pub fn new(pending_input: Vec<u8>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (wake_tx, wake) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        let reader = thread::spawn(move || {
+            while !reader_stop.load(Ordering::Acquire) {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(false) => continue,
+                    Ok(true) => {
+                        let Ok(event) = event::read() else { break };
+                        if tx.send(event).is_err() {
+                            break;
+                        }
+                        let _ = wake_tx.send(());
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            deferred: VecDeque::new(),
+            pending_input: pending_input.into(),
+            rx,
+            wake,
+            stop,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn defer(&mut self, event: Event) {
+        self.deferred.push_back(event);
+    }
+
+    pub fn drain(&mut self) -> Result<Vec<Event>> {
+        drain_terminal_events(&mut self.deferred, &mut self.pending_input, &self.rx)
+    }
+
+    pub async fn notified(&mut self) -> Option<()> {
+        if !self.deferred.is_empty() || !self.pending_input.is_empty() {
+            return Some(());
+        }
+        self.wake.recv().await
+    }
+}
+
+impl Drop for TerminalEvents {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}

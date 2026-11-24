@@ -1,0 +1,160 @@
+use crossterm::event::{KeyEvent, MouseEventKind};
+use ratatui::{Terminal, backend::TestBackend};
+
+use super::*;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn paint(panel: &mut Panel, width: u16, height: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| panel.draw(frame, frame.area()))
+        .unwrap();
+    terminal
+}
+
+fn list(count: usize) -> Vec<ListItem> {
+    (0..count)
+        .map(|index| ListItem::new(format!("item-{index}"), format!("row {index}")))
+        .collect()
+}
+
+#[test]
+fn resize_and_mouse_share_list_geometry_and_offset() {
+    let mut panel = Panel::new(Widget::popup(
+        "Entries",
+        20,
+        6,
+        Widget::list("logs", list(20), 0),
+    ));
+    let mut screen = paint(&mut panel, 30, 12);
+    let coordinates = (6, 4);
+    assert_eq!(screen.backend().buffer()[coordinates].symbol(), "r");
+    assert!(
+        panel
+            .dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 4))
+            .is_none()
+    );
+
+    panel.dispatch(&mouse(
+        MouseEventKind::ScrollDown,
+        coordinates.0,
+        coordinates.1,
+    ));
+    screen
+        .draw(|frame| panel.draw(frame, frame.area()))
+        .unwrap();
+    assert_eq!(screen.backend().buffer()[(10, 4)].symbol(), "3");
+    let click = mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        coordinates.0,
+        coordinates.1,
+    );
+    assert!(matches!(
+        panel.dispatch(&click),
+        Some(PanelEvent::Selected { index: 3, item, .. }) if item == "item-3"
+    ));
+
+    assert!(matches!(
+        panel.dispatch(&key(KeyCode::End)),
+        Some(PanelEvent::Selected { index: 19, .. })
+    ));
+    let smaller = paint(&mut panel, 12, 4);
+    assert_eq!(smaller.backend().buffer()[(5, 1)].symbol(), "1");
+    assert_eq!(smaller.backend().buffer()[(6, 1)].symbol(), "8");
+    assert!(matches!(
+        panel.dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 2)),
+        Some(PanelEvent::Selected { index: 19, .. })
+    ));
+}
+
+#[test]
+fn scroll_clips_a_nested_list_and_handles_large_documents() {
+    let mut panel = Panel::new(Widget::scroll(
+        "viewport",
+        Widget::column(vec![
+            Widget::text("Header"),
+            Widget::list("logs", list(70_000), 0),
+        ]),
+    ));
+    paint(&mut panel, 20, 6);
+    panel.dispatch(&key(KeyCode::End));
+    let screen = paint(&mut panel, 20, 6);
+    assert_eq!(screen.backend().buffer()[(8, 5)].symbol(), "9");
+
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), 2, 5);
+    assert!(matches!(
+        panel.dispatch(&click),
+        Some(PanelEvent::Selected { index: 69_999, .. })
+    ));
+    assert!(matches!(
+        panel.dispatch(&key(KeyCode::Home)),
+        Some(PanelEvent::Selected { index: 0, .. })
+    ));
+    let screen = paint(&mut panel, 20, 6);
+    assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "r");
+    assert_eq!(screen.backend().buffer()[(4, 0)].symbol(), "0");
+}
+
+#[test]
+fn focus_and_grapheme_editing_work_across_tree_replacement() {
+    let view = |value| {
+        Widget::column(vec![
+            Widget::input("filter", value),
+            Widget::list("results", list(2), 0),
+        ])
+    };
+    let mut panel = Panel::new(view("a界"));
+    assert_eq!(panel.focused(), Some("filter"));
+    panel.dispatch(&key(KeyCode::Left));
+    let changed = panel.dispatch(&Event::Paste("🧑‍💻\nb".into()));
+    assert!(matches!(
+        changed,
+        Some(PanelEvent::Changed { value, .. }) if value == "a🧑‍💻 b界"
+    ));
+    panel.replace(view("a🧑‍💻 b界"));
+    assert!(matches!(
+        panel.dispatch(&key(KeyCode::Backspace)),
+        Some(PanelEvent::Changed { value, .. }) if value == "a🧑‍💻 界"
+    ));
+    panel.dispatch(&key(KeyCode::Tab));
+    assert_eq!(panel.focused(), Some("results"));
+    assert!(matches!(
+        panel.dispatch(&key(KeyCode::Enter)),
+        Some(PanelEvent::Submitted { id, value }) if id == "results" && value == "item-0"
+    ));
+    panel.dispatch(&key(KeyCode::BackTab));
+    assert_eq!(panel.focused(), Some("filter"));
+}
+
+#[test]
+fn async_addresses_survive_updates_but_expire_after_unmount_and_reopen() {
+    let mut panel = Panel::new(Widget::input("field", ""));
+    let address = panel.address("field").unwrap();
+    let root = panel.root_address();
+    panel.replace(Widget::input("field", "fresh"));
+    assert_eq!(
+        panel
+            .deliver(address.clone(), 41)
+            .map(|delivery| delivery.value),
+        Some(41)
+    );
+    panel.replace(Widget::text("Closed field"));
+    assert!(panel.deliver(address.clone(), 42).is_none());
+    assert!(panel.deliver(root.clone(), 43).is_some());
+    panel.replace(Widget::input("field", "reopened"));
+    assert!(panel.deliver(address, 44).is_none());
+    let new_panel = Panel::new(Widget::input("field", ""));
+    assert!(new_panel.deliver(root, 45).is_none());
+}
