@@ -1,8 +1,10 @@
 //! Terminal lifecycle, rendering, and event acquisition.
 
+// Only the Unix mouse-tracking choice reads the environment.
+#[cfg(unix)]
+use std::env;
 use std::{
     collections::VecDeque,
-    env,
     io::{self, Write},
     sync::{
         Arc, Mutex, MutexGuard,
