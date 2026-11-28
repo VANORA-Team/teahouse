@@ -10,7 +10,8 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::{
-    grapheme_width, link_parts, parse_osc8_sequence, terminal_escape_sequence_len, visible_width,
+    Osc8Link, grapheme_width, link_parts, parse_osc8_sequence, terminal_escape_sequence_len,
+    visible_width,
 };
 
 /// Paints `line` into `row` the same way `paint_row` paints an ANSI row.
@@ -108,8 +109,9 @@ pub fn write_run(buffer: &mut Buffer, row: u16, column: u16, text: &str, style: 
             rest = tail;
             // A closing sequence without an open link carries no text, and so does an open link
             // that never closes: without a label boundary the sequence is only zero-width.
-            if let Some(Some(_)) = parse_osc8_sequence(sequence)
+            if let Some(Some(link)) = parse_osc8_sequence(sequence)
                 && let Some((label, close, tail)) = link_parts(rest)
+                && is_safe_osc8_link(&link, label, close)
             {
                 let Ok(width) = u16::try_from(visible_width(label)) else {
                     break;
@@ -190,10 +192,140 @@ pub fn write_run(buffer: &mut Buffer, row: u16, column: u16, text: &str, style: 
     column
 }
 
+fn is_safe_osc8_link(link: &Osc8Link, label: &str, close: &str) -> bool {
+    !link.params.chars().any(char::is_control)
+        && is_safe_osc8_url(&link.url)
+        && !label.chars().any(char::is_control)
+        && matches!(close, "\x1b]8;;\x07" | "\x1b]8;;\x1b\\")
+}
+
+/// Only emit terminal hyperlinks for schemes that cannot launch arbitrary
+/// desktop handlers or reach remote file/UNC shares when clicked.
+fn is_safe_osc8_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(rest) =
+        strip_ascii_prefix(url, "https://").or_else(|| strip_ascii_prefix(url, "http://"))
+    {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = strip_ascii_prefix(url, "mailto:") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = strip_ascii_prefix(url, "file://") {
+        let path = if rest.starts_with('/') {
+            rest
+        } else if strip_ascii_prefix(rest, "localhost/").is_some() {
+            &rest["localhost".len()..]
+        } else {
+            return false;
+        };
+        // Reject UNC/remote share smuggling such as `file:////evil/share` or `file:///\\evil\share`.
+        return !path.starts_with("//") && !path.starts_with("/\\");
+    }
+    false
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
 fn cell_mut(buffer: &mut Buffer, row: u16, column: u16) -> Option<&mut Cell> {
     let area = buffer.area;
     if row >= area.height || column >= area.width {
         return None;
     }
     buffer.cell_mut((area.x.saturating_add(column), area.y.saturating_add(row)))
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::Rect;
+
+    use super::*;
+
+    fn painted_cells(text: &str, width: u16) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+        write_run(&mut buffer, 0, 0, text, Style::default());
+        buffer
+    }
+
+    fn row_symbols(buffer: &Buffer) -> String {
+        (0..buffer.area.width)
+            .filter_map(|col| buffer.cell((col, 0)))
+            .map(Cell::symbol)
+            .collect()
+    }
+
+    #[test]
+    fn write_run_emits_safe_osc8_hyperlink_targets() {
+        for url in [
+            "https://example.com/docs",
+            "HTTP://localhost:8080/status",
+            "mailto:user@example.com",
+            "file:///work/README.md",
+            "file:///C:/work/README.md",
+            "file://localhost/work/README.md",
+            "FILE://LOCALHOST/tmp/out.txt",
+        ] {
+            let input = format!("\x1b]8;;{url}\x1b\\open\x1b]8;;\x1b\\");
+            let buffer = painted_cells(&input, 20);
+            assert_eq!(
+                buffer.cell((0, 0)).unwrap().symbol(),
+                input,
+                "expected safe URL {url:?} to keep its OSC 8 wrapper"
+            );
+        }
+    }
+
+    #[test]
+    fn write_run_strips_unsafe_osc8_hyperlink_targets_and_paints_plain_label() {
+        for url in [
+            "vscode://file/etc/passwd",
+            "ssh://attacker@example.com",
+            "javascript:alert(1)",
+            "file://evil.com/share/payload.exe",
+            "file://192.168.1.5/share/file",
+            "file://localhost.evil.com/path",
+            "file://localhost@evil.com/path",
+            "file:////evil.com/share",
+            "file:///\\\\evil.com\\share",
+            "file://localhost//evil.com/share",
+            "https://example.com/\x1b[31mred",
+            "https://example.com/\nnewline",
+            "https://example.com/\u{009b}31m",
+            "https://",
+            "mailto:",
+        ] {
+            let input = format!("\x1b]8;;{url}\x1b\\click\x1b]8;;\x1b\\!");
+            let buffer = painted_cells(&input, 20);
+            let symbols = row_symbols(&buffer);
+            assert!(
+                !symbols.contains("\x1b]8;"),
+                "unsafe URL {url:?} must not emit OSC 8 sequence, got {symbols:?}"
+            );
+            assert_eq!(
+                symbols.trim_end(),
+                "click!",
+                "unsafe URL {url:?} should still paint its plain label"
+            );
+        }
+    }
+
+    #[test]
+    fn write_run_rejects_control_chars_in_osc8_params_or_label() {
+        let bad_params = "\x1b]8;id=1\n;https://example.com\x1b\\ok\x1b]8;;\x1b\\";
+        let symbols = row_symbols(&painted_cells(bad_params, 10));
+        assert!(!symbols.contains("\x1b]8;"));
+        assert_eq!(symbols.trim_end(), "ok");
+
+        let bad_label = "\x1b]8;;https://example.com\x1b\\ok\x1b[31m!\x1b]8;;\x1b\\";
+        let symbols = row_symbols(&painted_cells(bad_label, 10));
+        assert!(!symbols.contains("\x1b]8;"));
+        assert!(!symbols.contains("\x1b[31m"));
+        assert_eq!(symbols.trim_end(), "ok!");
+    }
 }
