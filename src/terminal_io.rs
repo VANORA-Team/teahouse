@@ -7,8 +7,8 @@ use std::{
     collections::VecDeque,
     io::{self, Write},
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, Once,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -99,6 +99,50 @@ struct TerminalState<E> {
     // re-reports them.
     effects: E,
     clear_on_shrink: bool,
+    panic_registered: bool,
+}
+
+static PANIC_HOOK: Once = Once::new();
+static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_FULLSCREEN_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn register_active_session(mode: ScreenMode) {
+    ACTIVE_SESSIONS.fetch_add(1, Ordering::AcqRel);
+    if mode == ScreenMode::Fullscreen {
+        ACTIVE_FULLSCREEN_SESSIONS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn unregister_active_session(mode: ScreenMode) {
+    ACTIVE_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    if mode == ScreenMode::Fullscreen {
+        ACTIVE_FULLSCREEN_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn restore_terminal_on_panic() {
+    let active = ACTIVE_SESSIONS.load(Ordering::Acquire) > 0;
+    let fullscreen = ACTIVE_FULLSCREEN_SESSIONS.load(Ordering::Acquire) > 0;
+    if active || terminal::is_raw_mode_enabled().unwrap_or(false) {
+        let mode = if fullscreen || !active {
+            ScreenMode::Fullscreen
+        } else {
+            ScreenMode::Regular
+        };
+        restore_terminal(mode, true, true, &[]);
+    }
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Restore the terminal before the previous hook prints so the panic
+            // message lands on the normal screen in cooked mode.
+            restore_terminal_on_panic();
+            previous(info);
+        }));
+    });
 }
 
 impl<E: TerminalEffects> TerminalIo<E> {
@@ -149,6 +193,10 @@ impl<E: TerminalEffects> TerminalIo<E> {
                 state.modify_other_keys_active,
                 &program_status,
             );
+            if state.panic_registered {
+                state.panic_registered = false;
+                unregister_active_session(state.tui_mode);
+            }
             state.generation = state.generation.wrapping_add(1);
         }
     }
@@ -216,7 +264,9 @@ impl<E: TerminalEffects> TerminalSession<E> {
         effects: E,
         keyboard_support: Option<KeyboardSupport>,
     ) -> Result<Self> {
+        install_panic_hook();
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        register_active_session(options.mode);
         let session = Self {
             terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
                 tui_mode: options.mode,
@@ -228,6 +278,7 @@ impl<E: TerminalEffects> TerminalSession<E> {
                 generation: 0,
                 effects,
                 clear_on_shrink: options.clear_on_shrink,
+                panic_registered: true,
             }))),
             keyboard_support,
         };
@@ -240,6 +291,14 @@ impl<E: TerminalEffects> TerminalSession<E> {
 
     pub fn reenter(&self, show_hardware_cursor: bool) -> Result<()> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        {
+            let mut state = self.terminal_io.lock();
+            state.restored = false;
+            if !state.panic_registered {
+                state.panic_registered = true;
+                register_active_session(state.tui_mode);
+            }
+        }
         if let Err(error) = self.enter_modes(show_hardware_cursor) {
             self.terminal_io.restore();
             return Err(error);
@@ -870,5 +929,20 @@ impl Drop for TerminalEvents {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_hook_installs_once_and_preserves_unwinding() {
+        install_panic_hook();
+        install_panic_hook();
+        let caught = std::panic::catch_unwind(|| {
+            panic!("expected test panic");
+        });
+        assert!(caught.is_err());
     }
 }
