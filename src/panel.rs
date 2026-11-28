@@ -11,7 +11,7 @@ use crossterm::event::{
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Clear},
 };
@@ -801,9 +801,18 @@ impl Painter<'_, '_> {
                 } else {
                     0
                 };
+                // A foreground-only highlight renders a space cursor invisibly at end-of-line or
+                // in an empty input; force reverse video unless an explicit background is present.
+                let cursor_style = if matches!(widget.highlight.bg, None | Some(Color::Reset))
+                    && !widget.highlight.add_modifier.contains(Modifier::REVERSED)
+                {
+                    widget.highlight.add_modifier(Modifier::REVERSED)
+                } else {
+                    widget.highlight
+                };
                 let line = if focused && value.is_empty() {
                     Line::from(vec![
-                        Span::styled(" ", widget.highlight),
+                        Span::styled(" ", cursor_style),
                         Span::styled(placeholder, Style::default().add_modifier(Modifier::DIM)),
                     ])
                 } else if focused {
@@ -811,10 +820,7 @@ impl Painter<'_, '_> {
                     let symbol = &value[cursor..next];
                     Line::from(vec![
                         Span::raw(&value[start..cursor]),
-                        Span::styled(
-                            if symbol.is_empty() { " " } else { symbol },
-                            widget.highlight,
-                        ),
+                        Span::styled(if symbol.is_empty() { " " } else { symbol }, cursor_style),
                         Span::raw(&value[next..]),
                     ])
                 } else if value.is_empty() {
@@ -912,11 +918,21 @@ impl Painter<'_, '_> {
                     width,
                     height,
                 );
-                let block = Block::bordered().title(title.clone()).style(style);
+                // Keep popup border styling on the frame and title without bleeding its
+                // foreground color into child input/list content.
+                let body_style = Style {
+                    fg: inherited.fg,
+                    ..style
+                };
+                let block = Block::bordered()
+                    .title(title.clone())
+                    .style(body_style)
+                    .border_style(style)
+                    .title_style(style);
                 let inside = block.inner(popup);
                 self.frame.render_widget(Clear, popup);
                 self.frame.render_widget(block, popup);
-                self.paint(body, Bounds::from_rect(inside), inside, style);
+                self.paint(body, Bounds::from_rect(inside), inside, body_style);
             }
         }
     }
@@ -1089,3 +1105,75 @@ fn edit_input(value: &mut String, location: &mut Option<usize>, event: &Event) -
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cursor_and_popup_tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+
+    fn render_panel(panel: &mut Panel, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| panel.draw(frame, frame.area()))
+            .unwrap();
+        terminal
+    }
+
+    #[test]
+    fn input_cursor_uses_reversed_modifier_when_highlight_has_no_background() {
+        let mut empty =
+            Panel::new(Widget::input("field", "").highlight_style(Style::new().fg(Color::Cyan)));
+        let screen = render_panel(&mut empty, 12, 1);
+        let cell = &screen.backend().buffer()[(0, 0)];
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.fg, Color::Cyan);
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+
+        let mut at_end =
+            Panel::new(Widget::input("field", "hi").highlight_style(Style::new().fg(Color::Cyan)));
+        let screen = render_panel(&mut at_end, 12, 1);
+        let end_cell = &screen.backend().buffer()[(2, 0)];
+        assert_eq!(end_cell.symbol(), " ");
+        assert!(end_cell.modifier.contains(Modifier::REVERSED));
+
+        let mut explicit_bg = Panel::new(
+            Widget::input("field", "")
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Yellow)),
+        );
+        let screen = render_panel(&mut explicit_bg, 12, 1);
+        let cell = &screen.backend().buffer()[(0, 0)];
+        assert_eq!(cell.fg, Color::Black);
+        assert_eq!(cell.bg, Color::Yellow);
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn popup_border_foreground_does_not_bleed_into_inner_controls() {
+        let mut panel = Panel::new(
+            Widget::popup(
+                "Title",
+                16,
+                5,
+                Widget::column(vec![
+                    Widget::input("query", "abc"),
+                    Widget::list("items", vec![ListItem::new("a", "first")], 0),
+                ]),
+            )
+            .style(Style::new().fg(Color::Blue)),
+        );
+        let screen = render_panel(&mut panel, 16, 5);
+        let buffer = screen.backend().buffer();
+        assert_eq!(buffer[(0, 0)].fg, Color::Blue, "border keeps popup fg");
+        assert_ne!(
+            buffer[(1, 1)].fg,
+            Color::Blue,
+            "input content must not inherit popup border fg"
+        );
+        assert_ne!(
+            buffer[(1, 2)].fg,
+            Color::Blue,
+            "list content must not inherit popup border fg"
+        );
+    }
+}
