@@ -64,6 +64,15 @@ impl TerminalEffects for () {
 
 pub struct TerminalSession<E: TerminalEffects = ()> {
     terminal_io: TerminalIo<E>,
+    keyboard_support: Option<KeyboardSupport>,
+}
+
+/// Result of a terminal's startup keyboard query, including a timed-out query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardSupport {
+    Kitty,
+    Legacy,
+    Unknown,
 }
 
 pub struct TerminalIo<E: TerminalEffects = ()>(Arc<Mutex<TerminalState<E>>>);
@@ -190,6 +199,23 @@ fn terminal_mouse_tracking_sequence() -> &'static str {
 
 impl<E: TerminalEffects> TerminalSession<E> {
     pub fn enter(options: TerminalOptions, effects: E) -> Result<Self> {
+        Self::enter_with_detection(options, effects, None)
+    }
+
+    /// Use a result collected by the application before taking the terminal lease.
+    pub fn enter_with_keyboard_support(
+        options: TerminalOptions,
+        effects: E,
+        keyboard_support: KeyboardSupport,
+    ) -> Result<Self> {
+        Self::enter_with_detection(options, effects, Some(keyboard_support))
+    }
+
+    fn enter_with_detection(
+        options: TerminalOptions,
+        effects: E,
+        keyboard_support: Option<KeyboardSupport>,
+    ) -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let session = Self {
             terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
@@ -203,6 +229,7 @@ impl<E: TerminalEffects> TerminalSession<E> {
                 effects,
                 clear_on_shrink: options.clear_on_shrink,
             }))),
+            keyboard_support,
         };
         if let Err(error) = session.enter_modes(options.show_hardware_cursor) {
             session.terminal_io.restore();
@@ -221,6 +248,8 @@ impl<E: TerminalEffects> TerminalSession<E> {
     }
 
     fn enter_modes(&self, show_hardware_cursor: bool) -> Result<()> {
+        #[cfg(not(unix))]
+        let _ = self.keyboard_support;
         let mut stdout = io::stdout();
         #[cfg(unix)]
         let mut keyboard_enhancement_pushed = false;
@@ -294,7 +323,11 @@ impl<E: TerminalEffects> TerminalSession<E> {
             // Query after pushing so a supported terminal reports the active
             // flags. Fall back to xterm modifyOtherKeys only when the query
             // confirms Kitty is unsupported; a timeout leaves input mode alone.
-            if matches!(terminal::supports_keyboard_enhancement(), Ok(false)) {
+            let use_legacy = self.keyboard_support.map_or_else(
+                || matches!(terminal::supports_keyboard_enhancement(), Ok(false)),
+                |support| support == KeyboardSupport::Legacy,
+            );
+            if use_legacy {
                 if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
                     restore_terminal(tui_mode, keyboard_enhancement_pushed, false, &[]);
                     return Err(error).context("enable modifyOtherKeys fallback");
