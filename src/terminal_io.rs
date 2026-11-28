@@ -22,7 +22,7 @@ use crossterm::event::{
 use crossterm::{
     cursor::{Hide, Show},
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
@@ -36,6 +36,10 @@ use ratatui::{
 };
 
 use crate::main_screen::{MainScreenRenderer, buffer_to_lines};
+
+mod key_paste;
+
+use key_paste::EventSource;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ScreenMode {
@@ -892,21 +896,28 @@ impl TerminalEvents {
         let (tx, rx) = std::sync::mpsc::channel();
         let (wake_tx, wake) = tokio::sync::mpsc::unbounded_channel();
         let reader = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                match event::poll(Duration::from_millis(50)) {
-                    Ok(false) => continue,
-                    Ok(true) => {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Ok(event) = event::read() else { break };
-                        if tx.send(event).is_err() {
-                            break;
-                        }
-                        let _ = wake_tx.send(());
-                    }
-                    Err(_) => break,
+            let mut input = key_paste::TerminalInput::new(stop);
+            // The event that ended a run of pasted keys, still to be delivered. It goes out before
+            // the reader stops, so a suspend never drops an event the reader already took.
+            let mut pending = None;
+            loop {
+                let event = match pending.take() {
+                    Some(event) => event,
+                    None if input.stopped() => break,
+                    None => match input.next_event(Duration::from_millis(50)) {
+                        Ok(Some(event)) => event,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    },
+                };
+                // A terminal that types a paste as keys gets it delivered as one paste, so its
+                // line breaks never reach the application as Enter presses.
+                let (events, ended_by) = key_paste::fold_key_paste(&mut input, event);
+                pending = ended_by;
+                if events.into_iter().any(|event| tx.send(event).is_err()) {
+                    break;
                 }
+                let _ = wake_tx.send(());
             }
         });
         (rx, wake, reader)

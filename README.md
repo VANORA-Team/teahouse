@@ -37,6 +37,11 @@ The SDK depends on general-purpose Rust crates.
   from `TerminalEvents::drain` and wait on `TerminalEvents::notified` alongside
   application events and the next `FrameClock` deadline. A dirty frame is eligible
   at most once every 16 ms.
+- A paste always arrives as one `Event::Paste`. Crossterm reports one only for a
+  bracketed paste on Unix; Windows Terminal types a paste into the console as one
+  key per character. `TerminalEvents` folds a run of text keys that arrive faster
+  than a person types back into the paste, so its line breaks never reach the
+  application as Enter presses. A key typed by hand is delivered unchanged.
 - Render with `TerminalRuntime::draw`. Its callback gets a normal Ratatui frame,
   regardless of which screen owns the output. The runtime serializes writes with
   session restoration and sends any fullscreen output that must follow the frame
