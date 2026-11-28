@@ -866,6 +866,15 @@ impl TerminalRuntime {
     }
 }
 
+type ReaderParts = (
+    std::sync::mpsc::Receiver<Event>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    JoinHandle<()>,
+);
+
+#[cfg(test)]
+type ReaderSpawner = Arc<dyn Fn(Arc<AtomicBool>) -> ReaderParts + Send + Sync>;
+
 /// The terminal reader wakes the application without polling its render loop.
 pub struct TerminalEvents {
     deferred: VecDeque<Event>,
@@ -874,19 +883,22 @@ pub struct TerminalEvents {
     wake: tokio::sync::mpsc::UnboundedReceiver<()>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    spawner: ReaderSpawner,
 }
 
 impl TerminalEvents {
-    pub fn new(pending_input: Vec<u8>) -> Self {
+    fn spawn_terminal_reader(stop: Arc<AtomicBool>) -> ReaderParts {
         let (tx, rx) = std::sync::mpsc::channel();
         let (wake_tx, wake) = tokio::sync::mpsc::unbounded_channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let reader_stop = Arc::clone(&stop);
         let reader = thread::spawn(move || {
-            while !reader_stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) {
                 match event::poll(Duration::from_millis(50)) {
                     Ok(false) => continue,
                     Ok(true) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let Ok(event) = event::read() else { break };
                         if tx.send(event).is_err() {
                             break;
@@ -897,6 +909,12 @@ impl TerminalEvents {
                 }
             }
         });
+        (rx, wake, reader)
+    }
+
+    pub fn new(pending_input: Vec<u8>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, wake, reader) = Self::spawn_terminal_reader(Arc::clone(&stop));
         Self {
             deferred: VecDeque::new(),
             pending_input: pending_input.into(),
@@ -904,7 +922,35 @@ impl TerminalEvents {
             wake,
             stop,
             reader: Some(reader),
+            #[cfg(test)]
+            spawner: Arc::new(Self::spawn_terminal_reader),
         }
+    }
+
+    /// Stops and joins the background stdin reader so external tools or a
+    /// suspended shell do not race with it for TTY input.
+    pub fn suspend(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// Restarts the background stdin reader after a suspend, keeping any
+    /// already-deferred or buffered startup events intact.
+    pub fn resume(&mut self) {
+        if self.reader.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(not(test))]
+        let (rx, wake, reader) = Self::spawn_terminal_reader(Arc::clone(&stop));
+        #[cfg(test)]
+        let (rx, wake, reader) = (self.spawner)(Arc::clone(&stop));
+        self.rx = rx;
+        self.wake = wake;
+        self.stop = stop;
+        self.reader = Some(reader);
     }
 
     pub fn defer(&mut self, event: Event) {
@@ -925,16 +971,125 @@ impl TerminalEvents {
 
 impl Drop for TerminalEvents {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        self.suspend();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestEventsHarness {
+        events: TerminalEvents,
+        spawns: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        senders: Arc<Mutex<Vec<std::sync::mpsc::Sender<Event>>>>,
+        wakes: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<()>>>>,
+    }
+
+    fn test_events_with_counter() -> TestEventsHarness {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let senders = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+
+        let spawner: ReaderSpawner = {
+            let spawns = Arc::clone(&spawns);
+            let active = Arc::clone(&active);
+            let senders = Arc::clone(&senders);
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move |stop: Arc<AtomicBool>| {
+                spawns.fetch_add(1, Ordering::AcqRel);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (wake_tx, wake) = tokio::sync::mpsc::unbounded_channel();
+                senders.lock().unwrap().push(tx);
+                wakes.lock().unwrap().push(wake_tx);
+                let active = Arc::clone(&active);
+                active.fetch_add(1, Ordering::AcqRel);
+                let reader = thread::spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+                (rx, wake, reader)
+            })
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, wake, reader) = spawner(Arc::clone(&stop));
+        let events = TerminalEvents {
+            deferred: VecDeque::new(),
+            pending_input: VecDeque::new(),
+            rx,
+            wake,
+            stop,
+            reader: Some(reader),
+            spawner,
+        };
+        TestEventsHarness {
+            events,
+            spawns,
+            active,
+            senders,
+            wakes,
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_stops_reader_and_resume_restarts_preserving_deferred_events() {
+        let TestEventsHarness {
+            mut events,
+            spawns,
+            active,
+            senders,
+            wakes,
+        } = test_events_with_counter();
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let deferred_event = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        events.defer(deferred_event.clone());
+
+        events.suspend();
+        assert!(events.reader.is_none());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        // Calling suspend twice is a safe no-op.
+        events.suspend();
+        assert!(events.reader.is_none());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        events.resume();
+        assert!(events.reader.is_some());
+        assert_eq!(spawns.load(Ordering::Acquire), 2);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // Calling resume while already running does not spawn a second reader.
+        events.resume();
+        assert_eq!(spawns.load(Ordering::Acquire), 2);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // Deferred events survived the suspend/resume cycle.
+        assert_eq!(events.notified().await, Some(()));
+        assert_eq!(events.drain().unwrap(), vec![deferred_event]);
+
+        // The restarted reader delivers new events on its fresh channels.
+        let resumed_event = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        senders
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(resumed_event.clone())
+            .unwrap();
+        let _ = wakes.lock().unwrap().last().unwrap().send(());
+        assert_eq!(events.notified().await, Some(()));
+        assert_eq!(events.drain().unwrap(), vec![resumed_event]);
+
+        drop(events);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn panic_hook_installs_once_and_preserves_unwinding() {
