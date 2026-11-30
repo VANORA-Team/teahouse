@@ -44,8 +44,8 @@ The SDK depends on general-purpose Rust crates.
   application as Enter presses. A key typed by hand is delivered unchanged.
 - Render with `TerminalRuntime::draw`. Its callback gets a normal Ratatui frame,
   regardless of which screen owns the output. The runtime serializes writes with
-  session restoration and sends any fullscreen output that must follow the frame
-  under the same terminal lock. Provide `()` for the effects state when the app
+  session restoration and sends fullscreen frame effects after the cells, inside
+  the same synchronized update. Provide `()` for the effects state when the app
   has no terminal-specific cleanup. Dropping a session restores terminal modes.
   Continuous applications can use `TerminationSignal` to restore on common OS
   termination signals.

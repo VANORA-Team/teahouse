@@ -786,6 +786,7 @@ impl TerminalRuntime {
         })
     }
 
+    /// Writes `after_fullscreen` after the cells and before ending the synchronized update.
     /// Returns `None` if the terminal has been restored while the application was working.
     pub fn draw<E: TerminalEffects, T>(
         &mut self,
@@ -824,9 +825,7 @@ impl TerminalRuntime {
                 }
             }
         }
-        let mut result = None;
-        let paint = |frame: &mut Frame<'_>| result = Some(render(frame));
-        match &mut self.screen {
+        let result = match &mut self.screen {
             Screen::Regular(buffer) => {
                 if buffer.as_ref().is_none_or(|terminal| {
                     let area = terminal.backend().buffer().area();
@@ -838,7 +837,10 @@ impl TerminalRuntime {
                     );
                 }
                 let terminal = buffer.as_mut().expect("initialized offscreen buffer");
-                terminal.draw(paint).context("draw main-screen frame")?;
+                let mut result = None;
+                terminal
+                    .draw(|frame| result = Some(render(frame)))
+                    .context("draw main-screen frame")?;
                 let lines = buffer_to_lines(terminal.backend().buffer());
                 let clear_on_shrink = state.clear_on_shrink;
                 state.main_screen.set_clear_on_shrink(clear_on_shrink);
@@ -849,25 +851,41 @@ impl TerminalRuntime {
                         .context("write main-screen frame")?;
                     stdout.flush().context("flush main-screen frame")?;
                 }
+                result
             }
             Screen::Fullscreen(terminal) => {
-                crossterm::queue!(terminal.backend_mut(), terminal::BeginSynchronizedUpdate)
-                    .context("begin synchronized frame")?;
-                let drawn = terminal.draw(paint).map(|_| ());
-                let end = execute!(terminal.backend_mut(), terminal::EndSynchronizedUpdate);
-                drawn.context("draw fullscreen frame")?;
-                end.context("end synchronized frame")?;
-                if let Some(frame_result) = result.as_ref() {
-                    let bytes = after_fullscreen(frame_result);
-                    if !bytes.is_empty() {
-                        stdout.write_all(&bytes).context("write frame effects")?;
-                        stdout.flush().context("flush frame effects")?;
-                    }
-                }
+                Some(draw_fullscreen(terminal, render, after_fullscreen)?)
             }
-        }
+        };
         Ok(result)
     }
+}
+
+fn draw_fullscreen<W: Write, T>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    render: impl FnOnce(&mut Frame<'_>) -> T,
+    after_fullscreen: impl FnOnce(&T) -> Vec<u8>,
+) -> Result<T> {
+    crossterm::queue!(terminal.backend_mut(), terminal::BeginSynchronizedUpdate)
+        .context("begin synchronized frame")?;
+    let draw: Result<T> = (|| {
+        let mut result = None;
+        terminal
+            .draw(|frame| result = Some(render(frame)))
+            .context("draw fullscreen frame")?;
+        let result = result.expect("fullscreen frame was rendered");
+        // Konsole updates the input method's cursor rectangle at the end of the sync.
+        // Write the caret move on the same backend so it is applied before that update.
+        terminal
+            .backend_mut()
+            .write_all(&after_fullscreen(&result))
+            .context("write fullscreen frame effects")?;
+        Ok(result)
+    })();
+    let end = execute!(terminal.backend_mut(), terminal::EndSynchronizedUpdate);
+    let result = draw?;
+    end.context("end synchronized frame")?;
+    Ok(result)
 }
 
 type ReaderParts = (
@@ -989,6 +1007,47 @@ impl Drop for TerminalEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_fullscreen_frames_restore_the_caret_before_ending_sync() {
+        use ratatui::{TerminalOptions, Viewport, widgets::Paragraph};
+
+        let mut bytes = Vec::new();
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(io::BufWriter::new(&mut bytes)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 8, 4)),
+            },
+        )
+        .unwrap();
+        for text in ["Q", "QR"] {
+            draw_fullscreen(
+                &mut terminal,
+                |frame| frame.render_widget(Paragraph::new(text), Rect::new(0, 0, 8, 1)),
+                |()| b"\x1b[4;2H".to_vec(),
+            )
+            .unwrap();
+        }
+        drop(terminal);
+
+        let output = String::from_utf8(bytes).unwrap();
+        let mut updates = output.split("\x1b[?2026h");
+        assert_eq!(updates.next(), Some(""));
+        for cell in ['Q', 'R'] {
+            let update = updates.next().unwrap();
+            let (paint, _) = update.split_once("\x1b[?2026l").unwrap();
+            assert!(
+                paint.contains(cell),
+                "missing transcript update: {update:?}"
+            );
+            assert!(
+                paint.ends_with("\x1b[4;2H"),
+                "caret was not restored inside the update: {update:?}"
+            );
+        }
+        assert!(updates.next().is_none());
+    }
 
     struct TestEventsHarness {
         events: TerminalEvents,
