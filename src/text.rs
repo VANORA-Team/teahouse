@@ -81,7 +81,7 @@ pub fn visible_width(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    if text.is_ascii() && !text.contains('\x1b') && !text.contains('\t') {
+    if text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
         return text.len();
     }
     let mut width = 0;
@@ -118,4 +118,16 @@ pub fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
         cursor += rest.graphemes(true).next()?.len();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_control_width_matches_the_grapheme_path() {
+        assert_eq!(visible_width("a\r\nb\x7f"), 2);
+        assert_eq!(visible_width("a\r\nb\x7f界"), 4);
+        assert_eq!(visible_width("a\tb"), 5);
+    }
 }
