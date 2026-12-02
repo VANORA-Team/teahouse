@@ -74,7 +74,11 @@ pub fn grapheme_width(grapheme: &str) -> usize {
     {
         return 2;
     }
-    grapheme.width()
+    let halfwidth_sound_marks = grapheme
+        .chars()
+        .filter(|ch| matches!(*ch, '\u{FF9E}' | '\u{FF9F}'))
+        .count();
+    grapheme.width().saturating_add(halfwidth_sound_marks)
 }
 
 pub fn visible_width(text: &str) -> usize {
@@ -129,5 +133,17 @@ mod tests {
         assert_eq!(visible_width("a\r\nb\x7f"), 2);
         assert_eq!(visible_width("a\r\nb\x7f界"), 4);
         assert_eq!(visible_width("a\tb"), 5);
+    }
+
+    #[test]
+    fn halfwidth_katakana_sound_marks_match_ratatui_cell_width() {
+        use ratatui::buffer::{Cell, CellWidth};
+        for sample in ["\u{FF76}\u{FF9E}", "\u{FF8A}\u{FF9F}", "\u{FF9E}"] {
+            assert_eq!(
+                grapheme_width(sample),
+                usize::from(Cell::new(sample).cell_width()),
+                "mismatch for {sample:?}"
+            );
+        }
     }
 }

@@ -676,6 +676,88 @@ fn coalesce_repeated_event(latest: &Event, pending: Event) -> std::result::Resul
 /// Turn bytes cached by the startup palette query back into the keys they
 /// encode, so a key pressed while the terminal answered is not swallowed.
 fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
+    loop {
+        let first = *pending.front()?;
+        if first == 0x1b {
+            if pending.len() == 1 {
+                pending.pop_front();
+                return Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+            }
+            match pending.get(1).copied() {
+                Some(b']') => {
+                    // Consume OSC reply/control sequences (BEL or ST terminated)
+                    // instead of surfacing their payload bytes as typed keys.
+                    let mut index = 2;
+                    let mut end = None;
+                    while index < pending.len() {
+                        if pending[index] == 0x07 {
+                            end = Some(index + 1);
+                            break;
+                        }
+                        if pending[index] == 0x1b && pending.get(index + 1) == Some(&b'\\') {
+                            end = Some(index + 2);
+                            break;
+                        }
+                        index += 1;
+                    }
+                    let Some(end) = end else {
+                        pending.clear();
+                        return None;
+                    };
+                    for _ in 0..end {
+                        pending.pop_front();
+                    }
+                    continue;
+                }
+                Some(b'[') => {
+                    let final_index = (2..pending.len()).find(|&idx| {
+                        let byte = pending[idx];
+                        (0x40..=0x7e).contains(&byte)
+                    });
+                    let Some(final_index) = final_index else {
+                        pending.clear();
+                        return None;
+                    };
+                    let mut sequence = Vec::with_capacity(final_index + 1);
+                    for _ in 0..=final_index {
+                        if let Some(byte) = pending.pop_front() {
+                            sequence.push(byte);
+                        }
+                    }
+                    let final_byte = sequence[sequence.len() - 1];
+                    let params = &sequence[2..sequence.len() - 1];
+                    if let Some(key) = decode_csi_key(params, final_byte) {
+                        return Some(Event::Key(key));
+                    }
+                    continue;
+                }
+                Some(b'O') => {
+                    if pending.len() < 3 {
+                        pending.clear();
+                        return None;
+                    }
+                    pending.pop_front();
+                    pending.pop_front();
+                    let code = pending.pop_front()?;
+                    if let Some(key) = decode_ss3_key(code) {
+                        return Some(Event::Key(key));
+                    }
+                    continue;
+                }
+                Some(_) => {
+                    pending.pop_front();
+                    let mut key = decode_plain_pending_key(pending)?;
+                    key.modifiers |= KeyModifiers::ALT;
+                    return Some(Event::Key(key));
+                }
+                None => unreachable!(),
+            }
+        }
+        return decode_plain_pending_key(pending).map(Event::Key);
+    }
+}
+
+fn decode_plain_pending_key(pending: &mut VecDeque<u8>) -> Option<KeyEvent> {
     let first = *pending.front()?;
     let key = match first {
         b'\r' | b'\n' => {
@@ -716,10 +798,7 @@ fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
             let width = utf8_char_width(first);
             if pending.len() < width {
                 pending.clear();
-                return Some(Event::Key(KeyEvent::new(
-                    KeyCode::Char('\u{FFFD}'),
-                    KeyModifiers::NONE,
-                )));
+                return Some(KeyEvent::new(KeyCode::Char('\u{FFFD}'), KeyModifiers::NONE));
             }
             let bytes = pending.iter().copied().take(width).collect::<Vec<_>>();
             let decoded = std::str::from_utf8(&bytes).ok();
@@ -737,7 +816,109 @@ fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
             KeyEvent::new(KeyCode::Char(character), modifiers)
         }
     };
-    Some(Event::Key(key))
+    Some(key)
+}
+
+fn decode_csi_modifiers(param: Option<u32>) -> KeyModifiers {
+    let Some(bits) = param.and_then(|value| value.checked_sub(1)) else {
+        return KeyModifiers::NONE;
+    };
+    let mut modifiers = KeyModifiers::NONE;
+    if bits & 1 != 0 {
+        modifiers |= KeyModifiers::SHIFT;
+    }
+    if bits & 2 != 0 {
+        modifiers |= KeyModifiers::ALT;
+    }
+    if bits & 4 != 0 {
+        modifiers |= KeyModifiers::CONTROL;
+    }
+    if bits & 8 != 0 {
+        modifiers |= KeyModifiers::SUPER;
+    }
+    modifiers
+}
+
+fn parse_csi_part(part: &str) -> Option<u32> {
+    let primary = part.split(':').next().unwrap_or(part);
+    if primary.is_empty() {
+        return None;
+    }
+    primary.parse::<u32>().ok()
+}
+
+fn decode_csi_key(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
+    let params_str = std::str::from_utf8(params).ok()?;
+    if params_str
+        .bytes()
+        .any(|byte| !matches!(byte, b'0'..=b'9' | b';' | b':'))
+    {
+        return None;
+    }
+    let parts = if params_str.is_empty() {
+        Vec::new()
+    } else {
+        params_str.split(';').collect::<Vec<_>>()
+    };
+    let first = parts.first().copied().and_then(parse_csi_part);
+    let second = parts.get(1).copied().and_then(parse_csi_part);
+    match final_byte {
+        b'A' => Some(KeyEvent::new(KeyCode::Up, decode_csi_modifiers(second))),
+        b'B' => Some(KeyEvent::new(KeyCode::Down, decode_csi_modifiers(second))),
+        b'C' => Some(KeyEvent::new(KeyCode::Right, decode_csi_modifiers(second))),
+        b'D' => Some(KeyEvent::new(KeyCode::Left, decode_csi_modifiers(second))),
+        b'H' => Some(KeyEvent::new(KeyCode::Home, decode_csi_modifiers(second))),
+        b'F' => Some(KeyEvent::new(KeyCode::End, decode_csi_modifiers(second))),
+        b'Z' => Some(KeyEvent::new(
+            KeyCode::BackTab,
+            decode_csi_modifiers(second) | KeyModifiers::SHIFT,
+        )),
+        b'~' => {
+            let code = match first? {
+                1 | 7 => KeyCode::Home,
+                2 => KeyCode::Insert,
+                3 => KeyCode::Delete,
+                4 | 8 => KeyCode::End,
+                5 => KeyCode::PageUp,
+                6 => KeyCode::PageDown,
+                11..=15 => KeyCode::F((first? - 10) as u8),
+                17..=21 => KeyCode::F((first? - 11) as u8),
+                23..=24 => KeyCode::F((first? - 12) as u8),
+                _ => return None,
+            };
+            Some(KeyEvent::new(code, decode_csi_modifiers(second)))
+        }
+        b'u' => {
+            let codepoint = first?;
+            let modifiers = decode_csi_modifiers(second);
+            let code = match codepoint {
+                9 => KeyCode::Tab,
+                13 => KeyCode::Enter,
+                27 => KeyCode::Esc,
+                127 => KeyCode::Backspace,
+                cp => KeyCode::Char(char::from_u32(cp)?),
+            };
+            Some(KeyEvent::new(code, modifiers))
+        }
+        _ => None,
+    }
+}
+
+fn decode_ss3_key(code: u8) -> Option<KeyEvent> {
+    let key = match code {
+        b'P' => KeyCode::F(1),
+        b'Q' => KeyCode::F(2),
+        b'R' => KeyCode::F(3),
+        b'S' => KeyCode::F(4),
+        b'H' => KeyCode::Home,
+        b'F' => KeyCode::End,
+        b'A' => KeyCode::Up,
+        b'B' => KeyCode::Down,
+        b'C' => KeyCode::Right,
+        b'D' => KeyCode::Left,
+        _ => return None,
+    };
+    Some(KeyEvent::new(key, KeyModifiers::NONE))
 }
 
 fn utf8_char_width(first: u8) -> usize {
@@ -1169,5 +1350,36 @@ mod tests {
             panic!("expected test panic");
         });
         assert!(caught.is_err());
+    }
+
+    #[test]
+    fn pending_input_decodes_escape_keys_and_drops_osc_or_unknown_sequences() {
+        let mut bytes: VecDeque<u8> =
+            b"\x1b]11;rgb:0000/0000/0000\x07\x1b[A\x1b[1;5C\x1b[Z\x1b[3~\x1b[13;2u\x1bOP\x1bb\x1b[?1;2cx\x1b"
+                .iter()
+                .copied()
+                .collect();
+        let mut decoded = Vec::new();
+        while let Some(event) = pending_input_event(&mut bytes) {
+            decoded.push(event);
+        }
+        assert_eq!(
+            decoded,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ]
+        );
+
+        let mut incomplete_osc: VecDeque<u8> = b"\x1b]11;rgb:00".iter().copied().collect();
+        assert_eq!(pending_input_event(&mut incomplete_osc), None);
+        assert!(incomplete_osc.is_empty());
     }
 }

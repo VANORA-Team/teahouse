@@ -209,10 +209,16 @@ impl MainScreenRenderer {
     /// Move the cursor past the last rendered row so later output (a shell
     /// prompt, the external editor banner) starts below the TUI.
     pub fn finish(&self) -> String {
-        if self.previous_lines.is_empty() {
+        let Some(last_row) = self.previous_lines.len().checked_sub(1) else {
             return String::new();
-        }
-        "\r\n".to_owned()
+        };
+        let mut output = String::new();
+        push_vertical(
+            &mut output,
+            last_row as isize - self.hardware_cursor_row as isize,
+        );
+        output.push_str("\r\n");
+        output
     }
 
     /// Render `lines` (one per terminal row, already style-encoded) for a
@@ -366,7 +372,7 @@ impl MainScreenRenderer {
             output.push_str(line);
         }
         let mut final_cursor_row = render_end;
-        if self.previous_lines.len() > lines.len() {
+        if self.clear_on_shrink && self.previous_lines.len() > lines.len() {
             // Clear the rows the shorter content no longer covers.
             if render_end + 1 < lines.len() {
                 push_move_down(&mut output, lines.len() - 1 - render_end);
@@ -653,5 +659,27 @@ mod tests {
         renderer.render(lines(&["a"]), 10, 5);
 
         assert_eq!(renderer.finish(), "\r\n");
+    }
+
+    #[test]
+    fn finish_moves_from_middle_cursor_row_to_last_rendered_row() {
+        let mut renderer = MainScreenRenderer::default();
+        renderer.render(lines(&["a", "b", "c"]), 10, 5);
+        renderer.render(lines(&["A", "b", "c"]), 10, 5);
+
+        assert_eq!(renderer.finish(), "\x1b[2B\r\n");
+    }
+
+    #[test]
+    fn shrinking_with_changed_line_respects_clear_on_shrink_disabled() {
+        let mut renderer = MainScreenRenderer::default();
+        renderer.render(lines(&["a", "b", "c"]), 10, 5);
+
+        let output = renderer.render(lines(&["A"]), 10, 5);
+
+        assert_eq!(
+            output,
+            format!("{SYNC_START}\x1b[2A\r{ERASE_LINE}A{SYNC_END}")
+        );
     }
 }

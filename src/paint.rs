@@ -3,7 +3,7 @@
 use std::num::NonZeroU16;
 
 use ratatui::{
-    buffer::{Buffer, Cell, CellDiffOption},
+    buffer::{Buffer, Cell, CellDiffOption, CellWidth},
     style::Style,
     text::Line,
 };
@@ -175,15 +175,25 @@ pub fn write_run(buffer: &mut Buffer, row: u16, column: u16, text: &str, style: 
             column = column.saturating_add(width);
             continue;
         }
+        let mut forced_width = false;
         if let Some(cell) = cell_mut(buffer, row, column) {
             cell.reset();
             cell.set_symbol(grapheme);
             cell.set_style(style);
+            if cell.cell_width() != width
+                && let Some(forced) = NonZeroU16::new(width)
+            {
+                cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
+                forced_width = true;
+            }
         }
         let mut covered = 1u16;
         while covered < width {
             if let Some(cell) = cell_mut(buffer, row, column.saturating_add(covered)) {
                 cell.reset();
+                if forced_width {
+                    cell.set_diff_option(CellDiffOption::Skip);
+                }
             }
             covered += 1;
         }
@@ -327,5 +337,20 @@ mod tests {
         assert!(!symbols.contains("\x1b]8;"));
         assert!(!symbols.contains("\x1b[31m"));
         assert_eq!(symbols.trim_end(), "ok!");
+    }
+
+    #[test]
+    fn write_run_forces_width_and_skips_trailing_cell_when_cell_width_differs() {
+        let buffer = painted_cells("\u{1F1FA}x", 6);
+        let lead = buffer.cell((0, 0)).unwrap();
+        assert_eq!(lead.symbol(), "\u{1F1FA}");
+        assert_eq!(lead.cell_width(), 2);
+        let empty = Buffer::empty(buffer.area);
+        let updates: Vec<(u16, u16, &str)> = empty
+            .diff(&buffer)
+            .into_iter()
+            .map(|(x, y, cell)| (x, y, cell.symbol()))
+            .collect();
+        assert_eq!(updates, vec![(0, 0, "\u{1F1FA}"), (2, 0, "x")]);
     }
 }
