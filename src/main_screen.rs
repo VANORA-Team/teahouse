@@ -184,6 +184,10 @@ fn push_code(out: &mut String, code: &str) {
 #[derive(Default)]
 pub struct MainScreenRenderer {
     previous_lines: Vec<String>,
+    /// Highest row count that may still hold rendered content on the terminal
+    /// screen (can exceed `previous_lines.len()` when shrinking with
+    /// `clear_on_shrink` disabled).
+    occupied_rows: usize,
     previous_width: usize,
     previous_height: usize,
     /// The logical line the hardware cursor sits on after the last write.
@@ -209,7 +213,11 @@ impl MainScreenRenderer {
     /// Move the cursor past the last rendered row so later output (a shell
     /// prompt, the external editor banner) starts below the TUI.
     pub fn finish(&self) -> String {
-        let Some(last_row) = self.previous_lines.len().checked_sub(1) else {
+        let Some(last_row) = self
+            .occupied_rows
+            .max(self.previous_lines.len())
+            .checked_sub(1)
+        else {
             return String::new();
         };
         let mut output = String::new();
@@ -230,7 +238,11 @@ impl MainScreenRenderer {
         let height_changed = self.previous_height != 0 && self.previous_height != height;
 
         // First frame: assume a clean screen at the cursor and write everything.
-        if self.previous_lines.is_empty() && !width_changed && !height_changed {
+        if self.previous_lines.is_empty()
+            && self.occupied_rows == 0
+            && !width_changed
+            && !height_changed
+        {
             return self.full_render(lines, width, height, false);
         }
         // Wrapping changes with the width and the visible viewport shifts with
@@ -258,12 +270,21 @@ impl MainScreenRenderer {
                 last_changed = index;
             }
         }
+        let previous_occupied = self.occupied_rows.max(self.previous_lines.len());
         let appended = lines.len() > self.previous_lines.len();
+        let shrunk = lines.len() < self.previous_lines.len();
         if appended {
             if first_changed.is_none() {
                 first_changed = Some(self.previous_lines.len());
             }
             last_changed = lines.len() - 1;
+        } else if shrunk && first_changed.is_none() {
+            first_changed = Some(lines.len());
+            last_changed = self.previous_lines.len() - 1;
+        } else if self.clear_on_shrink && previous_occupied > lines.len() && first_changed.is_none()
+        {
+            first_changed = Some(lines.len());
+            last_changed = previous_occupied - 1;
         }
         let Some(first_changed) = first_changed else {
             self.previous_viewport_top = prev_viewport_top;
@@ -275,12 +296,15 @@ impl MainScreenRenderer {
 
         // Nothing new to paint: move to the new end of content and erase the
         // rows the previous frame left behind. Under the range scan above this
-        // only happens when the previous frame had more lines, so the removed
-        // count is positive.
+        // only happens when the previous frame (or earlier uncleared rows) had
+        // more lines, so the removed count is positive.
         if first_changed >= lines.len() {
-            debug_assert!(self.previous_lines.len() > lines.len());
             let target_row = lines.len().saturating_sub(1);
-            let extra_lines = self.previous_lines.len() - lines.len();
+            let extra_lines = if self.clear_on_shrink {
+                previous_occupied.saturating_sub(lines.len())
+            } else {
+                self.previous_lines.len().saturating_sub(lines.len())
+            };
             if target_row < prev_viewport_top || extra_lines > height {
                 return self.full_render(lines, width, height, true);
             }
@@ -297,8 +321,8 @@ impl MainScreenRenderer {
             output.push('\r');
             // Without `clearOnShrink` the dropped rows stay as they are; the
             // cursor still moves to the new end of content and the tracked
-            // state below keeps later growth and diffs correct.
-            if self.clear_on_shrink {
+            // state below keeps later growth, `finish()`, and diffs correct.
+            if self.clear_on_shrink && extra_lines > 0 {
                 let clear_start_offset = usize::from(!lines.is_empty());
                 if clear_start_offset > 0 {
                     push_move_down(&mut output, clear_start_offset);
@@ -317,6 +341,11 @@ impl MainScreenRenderer {
             }
             output.push_str(SYNC_END);
             self.hardware_cursor_row = target_row;
+            self.occupied_rows = if self.clear_on_shrink {
+                lines.len()
+            } else {
+                previous_occupied.max(lines.len())
+            };
             self.previous_lines = lines;
             self.previous_width = width;
             self.previous_height = height;
@@ -372,14 +401,14 @@ impl MainScreenRenderer {
             output.push_str(line);
         }
         let mut final_cursor_row = render_end;
-        if self.clear_on_shrink && self.previous_lines.len() > lines.len() {
+        if self.clear_on_shrink && previous_occupied > lines.len() {
             // Clear the rows the shorter content no longer covers.
             if render_end + 1 < lines.len() {
                 push_move_down(&mut output, lines.len() - 1 - render_end);
                 final_cursor_row = lines.len() - 1;
             }
-            let extra_lines = self.previous_lines.len() - lines.len();
-            for _ in lines.len()..self.previous_lines.len() {
+            let extra_lines = previous_occupied - lines.len();
+            for _ in lines.len()..previous_occupied {
                 output.push_str("\r\n");
                 output.push_str(ERASE_LINE);
             }
@@ -390,6 +419,11 @@ impl MainScreenRenderer {
         self.hardware_cursor_row = final_cursor_row;
         self.previous_viewport_top =
             prev_viewport_top.max((final_cursor_row + 1).saturating_sub(height));
+        self.occupied_rows = if self.clear_on_shrink {
+            lines.len()
+        } else {
+            previous_occupied.max(lines.len())
+        };
         self.previous_lines = lines;
         self.previous_width = width;
         self.previous_height = height;
@@ -417,6 +451,11 @@ impl MainScreenRenderer {
 
         self.hardware_cursor_row = lines.len().saturating_sub(1);
         self.previous_viewport_top = height.max(lines.len()) - height;
+        self.occupied_rows = if clear {
+            lines.len()
+        } else {
+            self.occupied_rows.max(lines.len())
+        };
         self.previous_lines = lines;
         self.previous_width = width;
         self.previous_height = height;
@@ -680,6 +719,33 @@ mod tests {
         assert_eq!(
             output,
             format!("{SYNC_START}\x1b[2A\r{ERASE_LINE}A{SYNC_END}")
+        );
+        // Uncleared rows remain on screen, so `finish()` must move below them.
+        assert_eq!(renderer.finish(), "\x1b[2B\r\n");
+    }
+
+    #[test]
+    fn shrinking_trailing_empty_rows_updates_cursor_and_occupied_rows() {
+        let mut renderer = MainScreenRenderer::default();
+        renderer.set_clear_on_shrink(true);
+        renderer.render(lines(&["a", ""]), 10, 5);
+        let output = renderer.render(lines(&["a"]), 10, 5);
+        assert!(
+            output.contains("\x1b[1A") && output.contains(ERASE_LINE),
+            "shrinking a trailing empty line must move cursor up and erase it: {output:?}"
+        );
+        assert_eq!(renderer.finish(), "\r\n");
+
+        // Shrinking to empty with clear_on_shrink disabled still keeps occupied_rows
+        // so the next non-empty frame uses line-erasing diff instead of bare first-frame write.
+        let mut kept = MainScreenRenderer::default();
+        kept.render(lines(&["a", "b"]), 10, 5);
+        kept.render(Vec::new(), 10, 5);
+        assert_eq!(kept.finish(), "\x1b[1B\r\n");
+        let repainted = kept.render(lines(&["X"]), 10, 5);
+        assert!(
+            repainted.contains(ERASE_LINE),
+            "repainting after shrink-to-empty must erase existing row content: {repainted:?}"
         );
     }
 }

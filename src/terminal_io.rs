@@ -744,6 +744,10 @@ fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
                     }
                     continue;
                 }
+                Some(0x1b) => {
+                    pending.pop_front();
+                    return Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+                }
                 Some(_) => {
                     pending.pop_front();
                     let mut key = decode_plain_pending_key(pending)?;
@@ -861,6 +865,13 @@ fn decode_csi_key(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
         params_str.split(';').collect::<Vec<_>>()
     };
     let first = parts.first().copied().and_then(parse_csi_part);
+    if parts
+        .get(1)
+        .and_then(|part| part.split(':').nth(1))
+        .is_some_and(|event_type| event_type == "3")
+    {
+        return None;
+    }
     let second = parts.get(1).copied().and_then(parse_csi_part);
     match final_byte {
         b'A' => Some(KeyEvent::new(KeyCode::Up, decode_csi_modifiers(second))),
@@ -1381,5 +1392,24 @@ mod tests {
         let mut incomplete_osc: VecDeque<u8> = b"\x1b]11;rgb:00".iter().copied().collect();
         assert_eq!(pending_input_event(&mut incomplete_osc), None);
         assert!(incomplete_osc.is_empty());
+
+        // ESC followed by a CSI arrow sequence must emit bare Esc then Up, and
+        // Kitty key-release events (`:3`) must be ignored rather than replayed as presses.
+        let mut esc_and_release: VecDeque<u8> = b"\x1b\x1b[A\x1b[97;1:3u\x1b[13;1:1u"
+            .iter()
+            .copied()
+            .collect();
+        let mut extra = Vec::new();
+        while let Some(event) = pending_input_event(&mut esc_and_release) {
+            extra.push(event);
+        }
+        assert_eq!(
+            extra,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ]
+        );
     }
 }
