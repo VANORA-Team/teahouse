@@ -6,13 +6,6 @@ Crossterm for terminal rendering and input and on Tokio for event delivery.
 Add the crate as a Cargo path or Git dependency. Run the commands below from
 the SDK checkout.
 
-## Vanora plugin development
-
-Vanora hosts a JavaScript frontend API for slash commands and interactive panels.
-The [plugin guide](plugins/README.md) covers the manifest, registration, callbacks,
-and the example package. The API contract lives in
-[`plugins/tui-v1.d.ts`](plugins/tui-v1.d.ts).
-
 ## Run the log viewer
 
 ```sh

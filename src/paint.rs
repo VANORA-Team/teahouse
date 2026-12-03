@@ -56,7 +56,7 @@ pub fn prepend_cell_prefix(buffer: &mut Buffer, row: u16, column: u16, prefix: &
         return;
     };
     // A cell with no visible width has no column for the diff to advance over, so a prefix on it
-    // would leave the row short by the cell the diff still counts; the transcript never paints one.
+    // would leave the row short by the cell the diff still counts.
     let Some(width) = NonZeroU16::new(cell_visible_width(cell)) else {
         return;
     };

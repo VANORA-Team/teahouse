@@ -1,8 +1,0 @@
-{
-  "apiVersion": 1,
-  "name": "plugin-demo",
-  "version": "0.1.0",
-  "description": "Filter a list and inspect an entry from a Vanora TUI command.",
-  "tui": { "entry": "tui.js" },
-  "permissions": { "session": "read" }
-}

@@ -324,7 +324,7 @@ impl<E: TerminalEffects> TerminalSession<E> {
         let modify_other_keys_active = false;
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
-        // where Enter would submit the prompt one line at a time.
+        // where Enter can trigger the application's submit action.
         let tui_mode = self.terminal_io.tui_mode();
         // The main screen keeps scrollback, so regular mode never enters the
         // alternate screen and never captures the mouse; the terminal's own
@@ -605,7 +605,7 @@ pub fn drain_terminal_events(
         // would trail the pointer and keep moving after the button is released. The handlers
         // place the pointer by position, so only the newest sample is worth painting. A window
         // being resized reports every size it passes through, and each one lays the whole
-        // transcript out again at its width, so only the size the terminal ends on is applied.
+        // view out again at its width, so only the size the terminal ends on is applied.
         if is_pointer_motion(&event) || matches!(event, Event::Resize(..)) {
             let mut latest = event;
             for _ in 0..MAX_COALESCED_EVENTS {
@@ -635,7 +635,7 @@ pub fn drain_terminal_events(
 /// The most key presses one loop iteration applies before it paints.
 pub const MAX_DRAINED_KEY_EVENTS: usize = 64;
 
-/// Whether `event` is a key the prompt or a picker applies.
+/// Whether `event` is a key press or repeat.
 fn is_key_press(event: &Event) -> bool {
     matches!(
         event,
@@ -1229,10 +1229,7 @@ mod tests {
         for cell in ['Q', 'R'] {
             let update = updates.next().unwrap();
             let (paint, _) = update.split_once("\x1b[?2026l").unwrap();
-            assert!(
-                paint.contains(cell),
-                "missing transcript update: {update:?}"
-            );
+            assert!(paint.contains(cell), "missing cell update: {update:?}");
             assert!(
                 paint.ends_with("\x1b[4;2H"),
                 "caret was not restored inside the update: {update:?}"
