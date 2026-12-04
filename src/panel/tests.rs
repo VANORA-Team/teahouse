@@ -31,6 +31,30 @@ fn list(count: usize) -> Vec<ListItem> {
 }
 
 #[test]
+fn clipboard_reads_the_focused_input_and_its_mount() {
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::input("query", "before"),
+        Widget::list("logs", list(2), 0),
+    ]));
+    let (address, value) = panel.focused_input().unwrap();
+    assert_eq!(value, "before");
+    assert!(matches!(
+        panel.dispatch(&Event::Paste(" after".to_owned())),
+        Some(PanelEvent::Changed { id, value }) if id == "query" && value == "before after"
+    ));
+    assert_eq!(
+        panel.focused_input(),
+        Some((address.clone(), "before after"))
+    );
+    panel.focus("logs");
+    assert_eq!(panel.focused_input(), None);
+    panel.replace(Widget::input("query", "replacement"));
+    assert!(panel.accepts(&address));
+    let fresh = Panel::new(Widget::input("query", "other panel"));
+    assert!(!fresh.accepts(&address));
+}
+
+#[test]
 fn resize_and_mouse_share_list_geometry_and_offset() {
     let mut panel = Panel::new(Widget::popup(
         "Entries",

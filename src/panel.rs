@@ -507,6 +507,16 @@ impl Panel {
         self.focus.as_deref()
     }
 
+    /// Reads the mounted input at focus so hosts can route a clipboard action.
+    pub fn focused_input(&self) -> Option<(ComponentAddress, &str)> {
+        let id = self.focused()?;
+        let state = self.components.get(id)?;
+        let Kind::Input { value, .. } = &self.root.find(&state.path).kind else {
+            return None;
+        };
+        Some((self.address(id)?, value))
+    }
+
     /// Read the selection model when a mounted list is drawn by an application adapter.
     pub fn list_selection(&self, id: &str) -> Option<ListSelection> {
         let state = self.components.get(id)?;
