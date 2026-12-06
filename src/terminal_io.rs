@@ -445,6 +445,11 @@ fn restore_terminal(
     let mut stdout = io::stdout();
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
+    // A panic can unwind through a frame whose synchronized update was begun
+    // but never ended; end it first so the restored terminal actually shows
+    // what comes next, including the panic message. Ending one that never
+    // began is harmless.
+    let _ = execute!(stdout, terminal::EndSynchronizedUpdate);
     // The program status and title are terminal state rather than screen content,
     // so they are cleared here: leaving them behind would keep a stale "working"
     // marker in the tab and tmux titles after the TUI is gone.
