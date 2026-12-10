@@ -1,9 +1,12 @@
 [package]
-name = "vanora-tui-sdk"
+name = "teahouse"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Terminal runtime and components for Ratatui and Crossterm applications"
+
+# Keep the SDK independent when checked out inside an application's workspace.
+[workspace]
 
 [dependencies]
 anyhow = "=1.0.104"

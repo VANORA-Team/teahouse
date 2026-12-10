@@ -1,10 +1,10 @@
-# Vanora TUI SDK
+# Teahouse
 
-`vanora-tui-sdk` provides a terminal session, a Ratatui renderer, frame pacing,
+`teahouse` provides a terminal session, a Ratatui renderer, frame pacing,
 and a panel toolkit for Rust terminal applications. It depends on Ratatui and
 Crossterm for terminal rendering and input and on Tokio for event delivery.
 Add the crate as a Cargo path or Git dependency. Run the commands below from
-the SDK checkout.
+the crate checkout.
 
 ## Run the log viewer
 
@@ -19,7 +19,20 @@ asynchronously when given a path. Type to filter the entries. Tab moves between
 the filter and results. Use the arrow keys to select an entry and Enter to open
 it. Esc returns from the entry or exits from the results.
 
-The SDK depends on general-purpose Rust crates.
+The crate depends on general-purpose Rust crates.
+
+## Run the streaming examples
+
+```sh
+cargo run --locked --example single_chat
+cargo run --locked --example multi_session
+```
+
+`single_chat` sends the typed line on Enter and streams a simulated reply into a
+transcript. `multi_session` streams three simulated sessions into separate
+transcripts and shows the selected one; a stream arriving in another session is
+marked unread. Both examples keep the input's draft and focus while text arrives,
+and use Page Up and Page Down to scroll the transcript.
 
 ## Run a UI
 
@@ -54,6 +67,19 @@ The SDK depends on general-purpose Rust crates.
   scroll bounds use. Schedule a redraw for terminal events even when there is no
   semantic event, since moving focus, the cursor, or the viewport changes the
   frame.
+- For streamed plain text, use a `Transcript`. `push_entry` appends a complete
+  message and `push_chunk` extends its last line, so a token stream grows without
+  rebuilding earlier text. It paints plain, un-styled text: `push_line` keeps the
+  characters of a Ratatui line but drops its span styles. The transcript draws
+  itself into a `Rect` with `paint`, which wraps at word boundaries for that
+  rectangle's width and returns the end of the last text row. Paint it above a
+  `Panel` that holds the input; `Widget::scroll` only accepts SDK `Widget`s, so it
+  cannot host the transcript. New text follows the newest line until the reader
+  scrolls back; `scroll_rows`, `scroll_to_top`, and `follow_bottom` change or
+  restore that, and `scroll_rows(0, rows)` only resolves the visible page without
+  changing the mode. A transcript is plain text and owns no session state: the
+  application decides which session a chunk belongs to. An append re-wraps only the
+  last line it touched; a width change re-wraps every line once.
 - Assign stable, unique, non-empty IDs to interactive widgets. `Panel::replace`
   keeps focus, input cursors, scroll state, and component mounts where IDs and
   kinds stay present. The new specification supplies the current input values

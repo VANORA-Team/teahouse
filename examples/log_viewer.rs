@@ -3,8 +3,7 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::oneshot;
-use vanora_tui_sdk::{
+use teahouse::{
     FrameClock, ListItem, Panel, PanelEvent, ScreenMode, TerminalEvents, TerminalOptions,
     TerminalRuntime, TerminalSession, TerminationSignal, Widget,
     crossterm::{event::Event, terminal},
@@ -13,6 +12,7 @@ use vanora_tui_sdk::{
         text::Text,
     },
 };
+use tokio::sync::oneshot;
 
 const SAMPLE: &str = "09:41:00 INFO  Started the log viewer
 09:41:02 DEBUG Loading local preferences
