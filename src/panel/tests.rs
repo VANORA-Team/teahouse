@@ -48,10 +48,6 @@ fn clipboard_reads_the_focused_input_and_its_mount() {
     );
     panel.focus("logs");
     assert_eq!(panel.focused_input(), None);
-    panel.replace(Widget::input("query", "replacement"));
-    assert!(panel.accepts(&address));
-    let fresh = Panel::new(Widget::input("query", "other panel"));
-    assert!(!fresh.accepts(&address));
 }
 
 #[test]

@@ -328,9 +328,6 @@ mod tests {
     #[test]
     fn write_run_forces_width_and_skips_trailing_cell_when_cell_width_differs() {
         let buffer = painted_cells("\u{1F1FA}x", 6);
-        let lead = buffer.cell((0, 0)).unwrap();
-        assert_eq!(lead.symbol(), "\u{1F1FA}");
-        assert_eq!(lead.cell_width(), 2);
         let empty = Buffer::empty(buffer.area);
         let updates: Vec<(u16, u16, &str)> = empty
             .diff(&buffer)

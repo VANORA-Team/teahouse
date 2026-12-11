@@ -606,8 +606,6 @@ mod tests {
 
         let output = renderer.render(lines(&["a"]), 10, 5);
 
-        assert!(!output.contains(ERASE_LINE));
-        assert!(!output.contains(CLEAR_SCREEN));
         assert_eq!(output, format!("{SYNC_START}\x1b[2A\r{SYNC_END}"));
         // The shortened frame is remembered, so repeating it writes nothing and
         // growing again only paints the new row.
