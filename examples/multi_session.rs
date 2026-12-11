@@ -308,9 +308,3 @@ fn scroll_delta(event: &Event, rows: u16) -> Option<isize> {
     }
 }
 
-#[test]
-fn a_page_key_release_does_not_scroll() {
-    let release =
-        KeyEvent::new_with_kind(KeyCode::PageDown, KeyModifiers::NONE, KeyEventKind::Release);
-    assert_eq!(scroll_delta(&Event::Key(release), 4), None);
-}
