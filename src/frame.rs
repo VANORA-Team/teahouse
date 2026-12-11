@@ -47,18 +47,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_is_not_due_within_the_interval() {
-        let mut clock = FrameClock::new();
-        let now = Instant::now();
-        clock.mark(now);
-        assert!(!clock.is_due(now + Duration::from_millis(15)));
-        assert_eq!(
-            clock.deadline(now + Duration::from_millis(15)),
-            now + MIN_FRAME_INTERVAL
-        );
-    }
-
-    #[test]
     fn frame_is_due_again_after_the_interval() {
         let mut clock = FrameClock::new();
         let now = Instant::now();

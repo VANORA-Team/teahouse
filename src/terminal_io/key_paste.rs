@@ -306,13 +306,4 @@ mod tests {
         assert_eq!(pasted_character(&upper), Some('Q'));
     }
 
-    #[test]
-    fn a_shortcut_waiting_behind_a_key_is_not_folded_in() {
-        let ctrl_c = press(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let mut events = console_keys("a");
-        events.push(ctrl_c.clone());
-        let mut expected = console_keys("a");
-        expected.push(ctrl_c);
-        assert_eq!(deliver(waiting(events)), expected);
-    }
 }

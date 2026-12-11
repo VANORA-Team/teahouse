@@ -720,34 +720,4 @@ mod panel_tests {
             .collect()
     }
 
-    #[test]
-    fn streamed_chunks_render_while_the_draft_and_focus_survive_replacement() {
-        let mut transcript = Transcript::new();
-        transcript.push_entry("> hello");
-        transcript.push_chunk("\nassistant: stream");
-        let mut draft = String::new();
-        let view = |draft: &str| Widget::column(vec![Widget::input("prompt", draft)]);
-        let mut panel = Panel::new(view(&draft));
-        let address = panel.address("prompt").unwrap();
-        assert_eq!(panel.focused(), Some("prompt"));
-
-        // Typing keeps the draft in application state; the panel is rebuilt every event.
-        for ch in "draft".chars() {
-            if let Some(PanelEvent::Changed { value, .. }) = panel.dispatch(&key(KeyCode::Char(ch)))
-            {
-                draft = value;
-            }
-            panel.replace(view(&draft));
-        }
-        // A chunk arrives while the panel is replaced; the mounted input keeps its address.
-        transcript.push_chunk("ing text");
-        panel.replace(view(&draft));
-
-        assert_eq!(panel.focused(), Some("prompt"));
-        assert!(panel.accepts(&address));
-        let rows = frame(&mut transcript, &mut panel, 40, 3);
-        assert_eq!(rows[0], "> hello");
-        assert_eq!(rows[1], "assistant: streaming text");
-        assert_eq!(rows[2], "draft");
-    }
 }

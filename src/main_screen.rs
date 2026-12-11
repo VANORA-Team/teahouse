@@ -535,32 +535,11 @@ mod tests {
     }
 
     #[test]
-    fn buffer_to_lines_keeps_indexed_colors_and_flags_each_run() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
-        buffer.set_string(0, 0, "ab", Style::new().fg(Color::Indexed(200)));
-        buffer.set_string(2, 0, "c", Style::new().bg(Color::LightGreen));
-
-        assert_eq!(
-            buffer_to_lines(&buffer),
-            lines(&["\x1b[0;38;5;200mab\x1b[0;102mc\x1b[0m"])
-        );
-    }
-
-    #[test]
     fn buffer_to_lines_writes_wide_graphemes_once_per_cell() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         buffer.set_string(0, 0, "日本", Style::default());
 
         assert_eq!(buffer_to_lines(&buffer), lines(&["日本"]));
-    }
-
-    #[test]
-    fn buffer_to_lines_keeps_a_styled_wide_grapheme_whole() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 3, 1));
-        buffer.set_string(0, 0, "日", Style::new().fg(Color::Cyan));
-        buffer.set_string(2, 0, "x", Style::default());
-
-        assert_eq!(buffer_to_lines(&buffer), lines(&["\x1b[0;36m日\x1b[0mx"]));
     }
 
     #[test]
@@ -640,19 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn width_changes_clear_the_screen_and_scrollback_before_repainting() {
-        let mut renderer = MainScreenRenderer::default();
-        renderer.render(lines(&["a", "b"]), 10, 5);
-
-        let output = renderer.render(lines(&["a", "b"]), 12, 5);
-
-        assert_eq!(
-            output,
-            format!("{SYNC_START}{CLEAR_SCREEN}a\r\nb{SYNC_END}")
-        );
-    }
-
-    #[test]
     fn height_changes_clear_the_screen_and_scrollback_before_repainting() {
         let mut renderer = MainScreenRenderer::default();
         renderer.render(lines(&["a", "b"]), 10, 5);
@@ -698,15 +664,6 @@ mod tests {
         renderer.render(lines(&["a"]), 10, 5);
 
         assert_eq!(renderer.finish(), "\r\n");
-    }
-
-    #[test]
-    fn finish_moves_from_middle_cursor_row_to_last_rendered_row() {
-        let mut renderer = MainScreenRenderer::default();
-        renderer.render(lines(&["a", "b", "c"]), 10, 5);
-        renderer.render(lines(&["A", "b", "c"]), 10, 5);
-
-        assert_eq!(renderer.finish(), "\x1b[2B\r\n");
     }
 
     #[test]

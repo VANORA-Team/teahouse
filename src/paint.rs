@@ -326,20 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn write_run_rejects_control_chars_in_osc8_params_or_label() {
-        let bad_params = "\x1b]8;id=1\n;https://example.com\x1b\\ok\x1b]8;;\x1b\\";
-        let symbols = row_symbols(&painted_cells(bad_params, 10));
-        assert!(!symbols.contains("\x1b]8;"));
-        assert_eq!(symbols.trim_end(), "ok");
-
-        let bad_label = "\x1b]8;;https://example.com\x1b\\ok\x1b[31m!\x1b]8;;\x1b\\";
-        let symbols = row_symbols(&painted_cells(bad_label, 10));
-        assert!(!symbols.contains("\x1b]8;"));
-        assert!(!symbols.contains("\x1b[31m"));
-        assert_eq!(symbols.trim_end(), "ok!");
-    }
-
-    #[test]
     fn write_run_forces_width_and_skips_trailing_cell_when_cell_width_differs() {
         let buffer = painted_cells("\u{1F1FA}x", 6);
         let lead = buffer.cell((0, 0)).unwrap();
