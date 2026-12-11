@@ -202,4 +202,3 @@ fn scroll_delta(event: &Event, rows: u16) -> Option<isize> {
         _ => None,
     }
 }
-

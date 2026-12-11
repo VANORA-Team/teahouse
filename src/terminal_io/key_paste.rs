@@ -305,5 +305,4 @@ mod tests {
         let upper = press(KeyCode::Char('Q'), KeyModifiers::SHIFT);
         assert_eq!(pasted_character(&upper), Some('Q'));
     }
-
 }
