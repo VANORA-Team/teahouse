@@ -6,7 +6,7 @@
 //! same ratatui frame into ANSI text lines and ports the differential writer of
 //! pi's `TuiMainScreen`: only changed rows are rewritten, appended rows advance
 //! with `\r\n` so the terminal scrolls them into scrollback, and a width or
-//! height change clears the screen plus scrollback before repainting everything.
+//! height change normally clears the screen plus scrollback before repainting.
 
 use std::fmt::Write as _;
 
@@ -196,6 +196,7 @@ pub struct MainScreenRenderer {
     /// `terminal.clearOnShrink`: erase the rows a shrunk frame dropped instead
     /// of leaving them untouched.
     clear_on_shrink: bool,
+    preserve_scrollback_on_height_change: bool,
 }
 
 impl MainScreenRenderer {
@@ -208,6 +209,11 @@ impl MainScreenRenderer {
     /// Set whether a shrunk frame erases the rows it dropped.
     pub fn set_clear_on_shrink(&mut self, enabled: bool) {
         self.clear_on_shrink = enabled;
+    }
+
+    /// Keep terminal history when a software keyboard changes the viewport height.
+    pub fn set_preserve_scrollback_on_height_change(&mut self, enabled: bool) {
+        self.preserve_scrollback_on_height_change = enabled;
     }
 
     /// Move the cursor past the last rendered row so later output (a shell
@@ -245,8 +251,17 @@ impl MainScreenRenderer {
         {
             return self.full_render(lines, width, height, false);
         }
-        // Wrapping changes with the width and the visible viewport shifts with
-        // the height, so both need the screen and scrollback cleared.
+        // A software keyboard can move the viewport without changing wrapping.
+        // Keep the cursor and rows in place if all the content still fits.
+        if height_changed
+            && !width_changed
+            && self.preserve_scrollback_on_height_change
+            && lines == self.previous_lines
+            && self.occupied_rows <= height.min(self.previous_height)
+        {
+            self.previous_height = height;
+            return String::new();
+        }
         if width_changed || height_changed {
             return self.full_render(lines, width, height, true);
         }
@@ -439,7 +454,15 @@ impl MainScreenRenderer {
     ) -> String {
         let mut output = String::from(SYNC_START);
         if clear {
-            output.push_str(CLEAR_SCREEN);
+            // Redraw the resized viewport from home without erasing terminal history.
+            if self.preserve_scrollback_on_height_change
+                && self.previous_width == width
+                && self.previous_height != height
+            {
+                output.push_str("\x1b[2J\x1b[H");
+            } else {
+                output.push_str(CLEAR_SCREEN);
+            }
         }
         for (index, line) in lines.iter().enumerate() {
             if index > 0 {
@@ -617,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn height_changes_clear_the_screen_and_scrollback_before_repainting() {
+    fn height_changes_respect_the_scrollback_policy() {
         let mut renderer = MainScreenRenderer::default();
         renderer.render(lines(&["a", "b"]), 10, 5);
 
@@ -627,6 +650,14 @@ mod tests {
             output,
             format!("{SYNC_START}{CLEAR_SCREEN}a\r\nb{SYNC_END}")
         );
+
+        renderer.set_preserve_scrollback_on_height_change(true);
+        assert!(renderer.render(lines(&["a", "b"]), 10, 5).is_empty());
+        let shorter = renderer.render(lines(&["input"]), 10, 1);
+        assert!(shorter.contains("input"));
+        assert!(!shorter.contains("\x1b[3J"));
+        let rewrapped = renderer.render(lines(&["input"]), 8, 5);
+        assert!(rewrapped.contains(CLEAR_SCREEN));
     }
 
     #[test]

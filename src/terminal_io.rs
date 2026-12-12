@@ -1041,6 +1041,10 @@ impl TerminalRuntime {
                 let lines = buffer_to_lines(terminal.backend().buffer());
                 let clear_on_shrink = state.clear_on_shrink;
                 state.main_screen.set_clear_on_shrink(clear_on_shrink);
+                // Android soft keyboards resize the terminal each time they open or close.
+                state
+                    .main_screen
+                    .set_preserve_scrollback_on_height_change(cfg!(target_os = "android"));
                 let output = state.main_screen.render(lines, width.into(), height.into());
                 if !output.is_empty() {
                     stdout
