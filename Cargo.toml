@@ -1,9 +1,11 @@
 [package]
 name = "teahouse"
 version = "0.1.0"
+publish = false
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Terminal runtime and components for Ratatui and Crossterm applications"
+repository = "https://github.com/VANORA-Team/teahouse"
 
 # Keep the SDK independent when checked out inside an application's workspace.
 [workspace]

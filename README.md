@@ -3,8 +3,20 @@
 `teahouse` provides a terminal session, a Ratatui renderer, frame pacing,
 and a panel toolkit for Rust terminal applications. It depends on Ratatui and
 Crossterm for terminal rendering and input and on Tokio for event delivery.
-Add the crate as a Cargo path or Git dependency. Run the commands below from
-the crate checkout.
+
+## Install
+
+Add the [GitHub release](https://github.com/VANORA-Team/teahouse/releases)
+to your application's `Cargo.toml` and commit the resulting `Cargo.lock` to pin
+the resolved commit.
+
+```toml
+[dependencies]
+teahouse = { git = "https://github.com/VANORA-Team/teahouse.git", tag = "v0.1.0", version = "=0.1.0" }
+```
+
+Cargo builds the library for your target. For local development, use a path
+dependency and run the commands below from the Teahouse checkout.
 
 ## Run the log viewer
 
@@ -18,8 +30,6 @@ The example opens sample entries when given no path and loads a UTF-8 file
 asynchronously when given a path. Type to filter the entries. Tab moves between
 the filter and results. Use the arrow keys to select an entry and Enter to open
 it. Esc returns from the entry or exits from the results.
-
-The crate depends on general-purpose Rust crates.
 
 ## Run the streaming examples
 
@@ -90,3 +100,11 @@ and use Page Up and Page Down to scroll the transcript.
   accepts only results for a matching mount. Dropping a panel or unmounting a
   component invalidates its addresses. The app owns the task and may cancel it
   when the component closes.
+
+## Release
+
+Push a tag matching `v<version>` in `Cargo.toml` to run CI and publish a GitHub
+Release with source archives and generated notes. To create a draft or
+pre-release, run **Release** from the Actions tab on the release commit.
+An existing tag must point to that commit. Teahouse is distributed through Git,
+and the manifest disables publishing to crates.io.
