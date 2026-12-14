@@ -3,33 +3,64 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// The length of the terminal escape sequence `text` starts with, or `None` when `text` starts
+/// with no complete sequence.
+///
+/// The grammar is ECMA-35's, so a sequence the paint path means to skip is skipped whole: a
+/// charset designer such as `ESC ( B` is three bytes, not the two a per-byte reading would take,
+/// and a control string such as DCS runs to its terminator. An unterminated sequence at the end of
+/// a streamed chunk is `None`: callers drop it rather than painting its payload.
 pub fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&0x1b) {
         return None;
     }
-    match bytes.get(1).copied()? {
-        b'[' => bytes
-            .iter()
-            .enumerate()
-            .skip(2)
-            .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
-            .map(|(index, _)| index + 1),
-        b']' => {
+    match *bytes.get(1)? {
+        // CSI: parameter bytes, then intermediate bytes, then one final byte.
+        b'[' => {
             let mut index = 2;
-            while index < bytes.len() {
-                if bytes[index] == 0x07 {
+            while let Some(byte) = bytes.get(index).copied() {
+                if (0x40..=0x7e).contains(&byte) {
                     return Some(index + 1);
                 }
-                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                    return Some(index + 2);
+                if !(0x20..=0x3f).contains(&byte) {
+                    return None;
                 }
                 index += 1;
             }
             None
         }
-        _ => Some(1 + text.get(1..)?.chars().next()?.len_utf8()),
+        // OSC also ends at BEL; the other control strings end at ST only.
+        b']' => string_sequence_len(bytes, true),
+        b'P' | b'X' | b'^' | b'_' => string_sequence_len(bytes, false),
+        // Any other escape: intermediates, then one final byte.
+        _ => {
+            let mut index = 1;
+            while let Some(byte) = bytes.get(index).copied() {
+                if (0x20..=0x2f).contains(&byte) {
+                    index += 1;
+                    continue;
+                }
+                return (0x30..=0x7e).contains(&byte).then_some(index + 1);
+            }
+            None
+        }
     }
+}
+
+/// The length of a control string (OSC, DCS, SOS, PM or APC) that ends with ST.
+fn string_sequence_len(bytes: &[u8], bel_terminates: bool) -> Option<usize> {
+    let mut index = 2;
+    while index < bytes.len() {
+        if bel_terminates && bytes[index] == 0x07 {
+            return Some(index + 1);
+        }
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+            return Some(index + 2);
+        }
+        index += 1;
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +164,40 @@ mod tests {
         assert_eq!(visible_width("a\r\nb\x7f"), 2);
         assert_eq!(visible_width("a\r\nb\x7f界"), 4);
         assert_eq!(visible_width("a\tb"), 5);
+    }
+
+    /// Every sequence the paint path skips has to be measured to its own last byte, so the
+    /// charset designers and control strings the SGR grammar does not cover leave no payload.
+    #[test]
+    fn escape_sequences_are_measured_to_their_final_byte() {
+        for sequence in [
+            "\x1b[31m",
+            "\x1b[?25l",
+            "\x1b(B",
+            "\x1b)0",
+            "\x1b#8",
+            "\x1b7",
+            "\x1b]0;title\x07",
+            "\x1b]8;;https://example.com\x1b\\",
+            "\x1bPq#0;2;0;0;0\x1b\\",
+            "\x1b_sos\x1b\\",
+        ] {
+            assert_eq!(
+                terminal_escape_sequence_len(sequence),
+                Some(sequence.len()),
+                "{sequence:?}"
+            );
+            assert_eq!(visible_width(sequence), 0, "{sequence:?}");
+        }
+        assert_eq!(visible_width("\x1b(B-    }"), 6);
+        for truncated in ["\x1b", "\x1b[31", "\x1b(", "\x1b]0;title", "\x1bPa"] {
+            assert_eq!(
+                terminal_escape_sequence_len(truncated),
+                None,
+                "{truncated:?}"
+            );
+        }
+        assert_eq!(terminal_escape_sequence_len("text"), None);
     }
 
     #[test]

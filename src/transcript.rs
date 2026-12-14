@@ -20,6 +20,8 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::text::terminal_escape_sequence_len;
+
 /// The position after the last painted text, for a caret or a status line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TranscriptCursor {
@@ -378,16 +380,26 @@ fn cursor_after(rows: &[String], area: Rect) -> Option<TranscriptCursor> {
 }
 
 /// Replaces tabs and control characters that would leave the cell grid.
+///
+/// A terminal escape sequence is dropped whole: the paint path skips one as zero-width, so its
+/// parameter bytes must never reach the cells as text.
 fn message(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch != '\n' && ch.is_control() {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect()
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            rest = &rest[sequence_len..];
+            continue;
+        }
+        let ch = rest.chars().next().expect("a non-empty string has a char");
+        clean.push(if ch != '\n' && ch.is_control() {
+            ' '
+        } else {
+            ch
+        });
+        rest = &rest[ch.len_utf8()..];
+    }
+    clean
 }
 
 #[cfg(test)]
@@ -431,10 +443,10 @@ mod tests {
     #[test]
     fn control_characters_and_tabs_never_reach_the_cell_grid() {
         let mut transcript = Transcript::new();
-        transcript.push_entry("a\tb\u{7f}c\rd\u{1b}[31me");
-        assert_eq!(transcript.text(), "a b c d [31me");
+        transcript.push_entry("a\tb\u{7f}c\rd\u{1b}[31me\x1b(Bf\u{1b}[m");
+        assert_eq!(transcript.text(), "a b c def");
         let rows = painted(&mut transcript, 40, 1);
-        assert_eq!(rows[0], "a b c d [31me");
+        assert_eq!(rows[0], "a b c def");
     }
 
     #[test]
