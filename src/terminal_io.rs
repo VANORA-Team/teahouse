@@ -1045,7 +1045,17 @@ impl TerminalRuntime {
                 state
                     .main_screen
                     .set_preserve_scrollback_on_height_change(cfg!(target_os = "android"));
-                let output = state.main_screen.render(lines, width.into(), height.into());
+                // The offscreen cursor marks the input method position. Keep the real
+                // cursor hidden because the main screen paints its own cursor cell.
+                let backend = terminal.backend();
+                let caret = backend.cursor_visible().then(|| {
+                    let position = backend.cursor_position();
+                    (position.x, position.y)
+                });
+                let output =
+                    state
+                        .main_screen
+                        .render_with_caret(lines, width.into(), height.into(), caret);
                 if !output.is_empty() {
                     stdout
                         .write_all(output.as_bytes())

@@ -192,6 +192,7 @@ pub struct MainScreenRenderer {
     previous_height: usize,
     /// The logical line the hardware cursor sits on after the last write.
     hardware_cursor_row: usize,
+    last_caret: Option<(u16, u16)>,
     previous_viewport_top: usize,
     /// `terminal.clearOnShrink`: erase the rows a shrunk frame dropped instead
     /// of leaving them untouched.
@@ -238,6 +239,44 @@ impl MainScreenRenderer {
     /// Render `lines` (one per terminal row, already style-encoded) for a
     /// `width`x`height` terminal and return the bytes to write.
     pub fn render(&mut self, lines: Vec<String>, width: usize, height: usize) -> String {
+        self.render_with_caret(lines, width, height, None)
+    }
+
+    /// Keep the hidden cursor at the input method's zero-based (column, row) in the viewport.
+    pub fn render_with_caret(
+        &mut self,
+        lines: Vec<String>,
+        width: usize,
+        height: usize,
+        caret: Option<(u16, u16)>,
+    ) -> String {
+        let mut output = self.render_rows(lines, width, height);
+        if let Some((column, row)) = caret
+            && (column as usize) < width
+            && (row as usize) < height
+            && (!output.is_empty() || self.last_caret != caret)
+        {
+            if output.is_empty() {
+                output.push_str(SYNC_START);
+            }
+            // The main screen can begin partway down the terminal. Move relative to the
+            // last painted line and keep the next diff anchored to the new cursor row.
+            let target = self.previous_viewport_top + usize::from(row);
+            push_vertical(
+                &mut output,
+                target as isize - self.hardware_cursor_row as isize,
+            );
+            let _ = write!(output, "\x1b[{}G", u32::from(column) + 1);
+            self.hardware_cursor_row = target;
+        }
+        self.last_caret = caret;
+        if !output.is_empty() {
+            output.push_str(SYNC_END);
+        }
+        output
+    }
+
+    fn render_rows(&mut self, lines: Vec<String>, width: usize, height: usize) -> String {
         let width = width.max(1);
         let height = height.max(1);
         let width_changed = self.previous_width != 0 && self.previous_width != width;
@@ -354,7 +393,6 @@ impl MainScreenRenderer {
                     (extra_lines + clear_start_offset).saturating_sub(1),
                 );
             }
-            output.push_str(SYNC_END);
             self.hardware_cursor_row = target_row;
             self.occupied_rows = if self.clear_on_shrink {
                 lines.len()
@@ -429,7 +467,6 @@ impl MainScreenRenderer {
             }
             push_move_up(&mut output, extra_lines);
         }
-        output.push_str(SYNC_END);
 
         self.hardware_cursor_row = final_cursor_row;
         self.previous_viewport_top =
@@ -470,7 +507,6 @@ impl MainScreenRenderer {
             }
             output.push_str(line);
         }
-        output.push_str(SYNC_END);
 
         self.hardware_cursor_row = lines.len().saturating_sub(1);
         self.previous_viewport_top = height.max(lines.len()) - height;
@@ -591,6 +627,22 @@ mod tests {
         let output = renderer.render(lines(&["a", "X"]), 10, 5);
 
         assert_eq!(output, format!("{SYNC_START}\r{ERASE_LINE}X{SYNC_END}"));
+    }
+
+    #[test]
+    fn animation_updates_keep_the_input_method_at_the_caret() {
+        let mut renderer = MainScreenRenderer::default();
+        let caret = Some((2, 1));
+        renderer.render_with_caret(lines(&["-", "ab", "footer"]), 10, 3, caret);
+        for spinner in ["/", "|"] {
+            let update =
+                renderer.render_with_caret(lines(&[spinner, "ab", "footer"]), 10, 3, caret);
+            assert_eq!(
+                update,
+                format!("{SYNC_START}\x1b[1A\r{ERASE_LINE}{spinner}\x1b[1B\x1b[3G{SYNC_END}")
+            );
+        }
+        assert_eq!(renderer.finish(), "\x1b[1B\r\n");
     }
 
     #[test]
