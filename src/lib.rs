@@ -14,8 +14,8 @@ pub use capabilities::{ColorDepth, TerminalCapabilities};
 pub use crossterm;
 pub use frame::FrameClock;
 pub use panel::{
-    ComponentAddress, ComponentResult, Dispatch, ListItem, ListSelection, Memo, Panel, PanelEvent,
-    Signal, Widget,
+    Component, ComponentAddress, ComponentContext, ComponentResult, ComponentWake, Dispatch,
+    ListItem, ListSelection, Memo, Panel, PanelEvent, Signal, Widget,
 };
 pub use ratatui;
 pub use terminal_io::{

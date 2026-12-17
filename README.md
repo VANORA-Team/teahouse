@@ -92,6 +92,12 @@ let status = Widget::reactive(move || {
 
 ## Compose interactive views
 
+- `Widget::component(id, control)` mounts a `Component`. A matching id and
+  Rust type preserve the current instance on a tree replacement. Implement
+  `update` to accept changes from the new specification. `mounted` receives a
+  `ComponentWake` that workers can use to request a frame. `unmounted` runs
+  when the control leaves the panel, changes type or the panel is dropped.
+  `Panel::component` and `component_mut` provide typed access to the instance.
 - `TerminalCapabilities::detect()` reads environment hints. After entering a
   session, use `session.capabilities()` for the keyboard negotiation result
   and cell size where available. Optional graphics and hyperlink protocols
@@ -152,7 +158,7 @@ let status = Widget::reactive(move || {
   covers local actions like moving a cursor. `Event` carries the same semantic
   `PanelEvent` as `dispatch`. Single-line inputs and ordinary lists leave
   modified shortcuts such as Ctrl+Tab and Shift+Enter to the application
-  when the terminal distinguishes them.
+  when the terminal distinguishes them. Custom controls can bind these keys.
 - Lists keep the selection in view across resizes. A scroll region also follows
   a focused editor or list as the surrounding layout changes. Scrolling with
   the wheel lets you browse independently until you navigate or select again.

@@ -22,6 +22,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Role, Theme, text::grapheme_width};
 
+mod component;
+use component::Mounted;
+pub use component::{Component, ComponentContext, ComponentWake};
+
 mod layout;
 mod signal;
 use layout::{Limits, Spacing};
@@ -116,6 +120,11 @@ enum Kind {
         body: Box<Widget>,
     },
     Surface(String),
+    Custom {
+        id: String,
+        kind: Interactive,
+        pending: Option<Box<dyn Component>>,
+    },
     Container {
         direction: Direction,
         children: Vec<Widget>,
@@ -154,6 +163,7 @@ enum Interactive {
     Input,
     List,
     Scroll,
+    Custom(std::any::TypeId),
 }
 
 impl Widget {
@@ -270,6 +280,7 @@ impl Widget {
 
     fn interactive(&self) -> Option<(&str, Interactive)> {
         match &self.kind {
+            Kind::Custom { id, kind, .. } => Some((id, *kind)),
             Kind::Input { id, .. } => Some((id, Interactive::Input)),
             Kind::List { id, .. } => Some((id, Interactive::List)),
             Kind::Scroll { id, .. } => Some((id, Interactive::Scroll)),
@@ -364,6 +375,7 @@ struct ComponentState {
     follow_selection: bool,
     visible: bool,
     path: Vec<usize>,
+    custom: Option<Box<Mounted>>,
 }
 
 impl ComponentState {
@@ -377,6 +389,7 @@ impl ComponentState {
             // Hosts may drive a selection model without ever painting this panel.
             visible: true,
             path: Vec::new(),
+            custom: None,
         }
     }
 }
@@ -462,6 +475,7 @@ pub struct Panel {
     focus: Option<String>,
     hits: Vec<Hit>,
     theme: Theme,
+    capture: Option<ComponentAddress>,
 }
 
 impl Panel {
@@ -475,6 +489,7 @@ impl Panel {
             focus: None,
             hits: Vec::new(),
             theme: Theme::default(),
+            capture: None,
         };
         panel.mount(true);
         panel
@@ -533,6 +548,16 @@ impl Panel {
                 state.path.clone_from(path);
                 if replaced && kind == Interactive::List {
                     state.follow_selection = true;
+                }
+            }
+            if let Kind::Custom { id, pending, .. } = &mut widget.kind
+                && let Some(control) = pending.take()
+            {
+                let slot = &mut states.get_mut(id).expect("mounted control").custom;
+                if let Some(mounted) = slot {
+                    mounted.update(control);
+                } else {
+                    *slot = Some(Box::new(Mounted::new(control, invalidation)));
                 }
             }
             let mut changed = replaced;
@@ -725,26 +750,40 @@ impl Panel {
             Event::Paste(_) => None,
             _ => return Dispatch::Ignored,
         };
+        if let Some(key) = key
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        {
+            let backward =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            return if self.step_focus(backward) {
+                Dispatch::Handled
+            } else {
+                Dispatch::Ignored
+            };
+        }
+        if let Some(id) = self.focus.as_deref()
+            && let Some(mounted) = self
+                .components
+                .get_mut(id)
+                .filter(|s| s.visible)
+                .and_then(|s| s.custom.as_mut())
+        {
+            let result = mounted.event(id, true, event);
+            if result != Dispatch::Ignored {
+                return result;
+            }
+        }
         if let Some(key) = key {
-            // Reserve modified commands for the host. Shift is part of ordinary
-            // text entry and reverse tabbing on both legacy and enhanced terminals.
-            let shifted_text_or_tab = key.modifiers == KeyModifiers::SHIFT
-                && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab);
-            if !key.modifiers.is_empty() && !shifted_text_or_tab {
+            // Custom controls can bind modified keys. Built-in controls leave
+            // them for the host except when entering shifted text.
+            if !key.modifiers.is_empty()
+                && !(key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Char(_)))
+            {
                 return Dispatch::Ignored;
             }
-            match key.code {
-                KeyCode::Esc => return Dispatch::Event(PanelEvent::Cancel),
-                KeyCode::Tab | KeyCode::BackTab => {
-                    let backward =
-                        key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
-                    return if self.step_focus(backward) {
-                        Dispatch::Handled
-                    } else {
-                        Dispatch::Ignored
-                    };
-                }
-                _ => {}
+            if key.code == KeyCode::Esc {
+                return Dispatch::Event(PanelEvent::Cancel);
             }
         }
         let Some(id) = self.focus.as_ref() else {
@@ -848,6 +887,49 @@ impl Panel {
     }
 
     fn mouse(&mut self, mouse: MouseEvent) -> Dispatch {
+        let down = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        let up = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+        if down {
+            self.capture = None;
+        }
+        let captured = self.capture.as_ref().filter(|addr| {
+            self.accepts(addr)
+                && (up || matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)))
+        });
+        let custom = captured.map(|addr| addr.id.clone()).or_else(|| {
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| h.contains(mouse))
+                .filter(|h| matches!(h.kind, Interactive::Custom(_)))
+                .map(|h| h.id.clone())
+        });
+        if up {
+            self.capture = None;
+        }
+        if let Some(id) = custom {
+            if down {
+                self.focus(&id);
+            }
+            let state = self.components.get_mut(&id).expect("mounted control");
+            if !state.visible {
+                return Dispatch::Ignored;
+            }
+            let result = state.custom.as_mut().expect("custom mount").event(
+                &id,
+                self.focus.as_ref() == Some(&id),
+                &Event::Mouse(mouse),
+            );
+            if down {
+                if result == Dispatch::Ignored {
+                    return Dispatch::Handled;
+                }
+                self.capture = self.address(&id);
+            }
+            if result != Dispatch::Ignored {
+                return result;
+            }
+        }
         let target = match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.hits.iter().rev().find(|hit| {
@@ -945,6 +1027,28 @@ impl Painter<'_, '_> {
             self.frame.buffer_mut().set_style(rect, style);
         }
         match &widget.kind {
+            Kind::Custom { id, kind, .. } => {
+                let state = self.components.get_mut(id).expect("mounted control");
+                state.visible = true;
+                self.hits.push(Hit {
+                    id: id.clone(),
+                    kind: *kind,
+                    rect,
+                    content_start: 0,
+                    viewport: rect.height.into(),
+                    content_length: 0,
+                });
+                state.custom.as_mut().expect("custom mount").render(
+                    self.frame,
+                    ComponentContext {
+                        id,
+                        area: rect,
+                        style,
+                        highlight,
+                        focused: self.focus == Some(id),
+                    },
+                );
+            }
             Kind::Surface(name) => (self.surface)(name, rect, self.frame),
             Kind::Bound { body, .. } => self.paint(body, bounds, rect, style),
             Kind::Text(text) => {

@@ -75,7 +75,7 @@ impl Widget {
         *self.measured.get_or_init(|| {
             let rows = match &self.kind {
                 Kind::Text(text) => text.height(),
-                Kind::Input { .. } | Kind::Surface(_) => 1,
+                Kind::Input { .. } | Kind::Surface(_) | Kind::Custom { .. } => 1,
                 Kind::Bound { body, .. } => body.natural_height(),
                 Kind::Container {
                     direction,
@@ -168,7 +168,7 @@ impl Widget {
         }
         let start = usize::try_from(bounds.y).ok()?;
         match &self.kind {
-            Kind::Input { .. } => Some(start),
+            Kind::Input { .. } | Kind::Custom { .. } => Some(start),
             Kind::List {
                 selected, items, ..
             } if state.follow_selection && !items.is_empty() => {
