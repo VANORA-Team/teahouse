@@ -44,6 +44,32 @@ transcripts and shows the selected one; a stream arriving in another session is
 marked unread. Both examples keep the input's draft and focus while text arrives,
 and use Page Up and Page Down to scroll the transcript.
 
+## Bind a view to a value
+
+A `Signal` can update one part of a panel while another holds an unsent draft.
+For example, a worker can clone `status` and call `set` when its work finishes.
+
+```rust
+use teahouse::{Panel, Signal, Widget};
+
+let status = Signal::new("Loading…");
+let panel = Panel::new(Widget::column(vec![
+    Widget::surface("document"),
+    status.bind(|message| Widget::text(*message)),
+    Widget::input("draft", ""),
+]));
+status.set("Ready");
+```
+
+Wait on `panel.changed()` alongside terminal events when no frame is pending.
+It stays ready until a draw. `Panel::draw` and `Panel::draw_with` refresh changed
+bindings before layout. Writes between frames coalesce, so use a queue for
+messages that must all be delivered. Each builder subscribes to its own signal.
+Reading another signal with `get()` takes a snapshot. Keep builders free of
+side effects and put editable controls outside a binding unless its value
+includes their latest edits. The panel keeps its last painted mouse targets
+until the next draw.
+
 ## Run a UI
 
 - Enter a `TerminalSession` with `TerminalOptions`. `ScreenMode::Fullscreen` uses
@@ -73,22 +99,32 @@ and use Page Up and Page Down to scroll the transcript.
   inputs, lists, vertical scroll regions, and centered popups. Text follows the
   supplied Ratatui lines, with clipping at the widget boundary. Containers
   distribute remaining cells across their flexible children. Use
-  `Widget::length` for fixed dimensions on the container axis.
+  `Widget::length` for fixed dimensions on the container axis. `Widget::grow`
+  sets a relative share of the remaining space. For example, two siblings with
+  weights 2 and 1 divide nine free columns into six and three. A vertical scroll
+  region measures its content at natural height.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
   cycle focus. The focused control interprets editing and navigation, and the
   panel emits semantic change, selection, submit, and cancel events.
   `Panel::draw` records the clipped geometry that subsequent mouse events and
   scroll bounds use. Schedule a redraw for terminal events even when there is no
   semantic event, since moving focus, the cursor, or the viewport changes the
-  frame.
+  frame. When sharing input with an application handler, use `Panel::route`
+  in place of `dispatch`. Forward only `Dispatch::Ignored` events. `Handled`
+  covers local actions like moving a cursor. `Event` carries the same semantic
+  `PanelEvent` as `dispatch`.
 - For streamed plain text, use a `Transcript`. `push_entry` appends a complete
   message and `push_chunk` extends its last line, so a token stream grows without
   rebuilding earlier text. It paints plain, un-styled text: `push_line` keeps the
   characters of a Ratatui line but drops its span styles. The transcript draws
   itself into a `Rect` with `paint`, which wraps at word boundaries for that
-  rectangle's width and returns the end of the last text row. Paint it above a
-  `Panel` that holds the input; `Widget::scroll` only accepts SDK `Widget`s, so it
-  cannot host the transcript. New text follows the newest line until the reader
+  rectangle's width and returns the end of the last text row. Use
+  `Widget::surface("document")` to reserve space inside a panel. Pass a closure
+  to `panel.draw_with(frame, area, |name, rect, frame| { ... })` that paints
+  the transcript into `rect` with `frame.buffer_mut()`. The rectangle is clipped
+  to the visible region. The application owns the contents and their scrolling.
+  A surface adds no focus stop. See `examples/single_chat.rs` for the complete loop.
+  New text follows the newest line until the reader
   scrolls back; `scroll_rows`, `scroll_to_top`, and `follow_bottom` change or
   restore that, and `scroll_rows(0, rows)` only resolves the visible page without
   changing the mode. A transcript is plain text and owns no session state: the

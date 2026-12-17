@@ -178,3 +178,82 @@ fn async_addresses_survive_updates_but_expire_after_unmount_and_reopen() {
     let new_panel = Panel::new(Widget::input("field", ""));
     assert!(new_panel.deliver(root, 45).is_none());
 }
+
+// A worker can replace a sibling while an editor owns an unsubmitted draft.
+#[tokio::test]
+async fn bound_views_keep_local_edits_and_retire_removed_controls() {
+    let visible = Signal::new(true);
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::input("draft", "ab"),
+        visible.bind(|show| {
+            if *show {
+                Widget::list("items", list(2), 0)
+            } else {
+                Widget::text("empty")
+            }
+        }),
+    ]));
+    let address = panel.address("items").unwrap();
+    paint(&mut panel, 12, 3);
+    assert_eq!(panel.route(&key(KeyCode::Left)), Dispatch::Handled);
+    assert_eq!(panel.route(&key(KeyCode::PageUp)), Dispatch::Ignored);
+    let writer = visible.clone();
+    tokio::spawn(async move {
+        writer.set(false);
+    })
+    .await
+    .unwrap();
+    panel.changed().await;
+    let screen = paint(&mut panel, 12, 3);
+    assert_eq!(screen.backend().buffer()[(0, 1)].symbol(), "e");
+    assert!(panel.deliver(address, 42).is_none());
+    assert!(matches!(panel.route(&key(KeyCode::Char('界'))),
+        Dispatch::Event(PanelEvent::Changed {value, ..}) if value == "a界b"));
+}
+
+// A custom view and an interactive sibling share a non-zero viewport, including
+// the rounding cell and any height taken by content above the row.
+#[test]
+fn surfaces_and_list_hits_follow_weighted_layout_and_signal_updates() {
+    let title = Signal::new("one");
+    let mut panel = Panel::new(Widget::column(vec![
+        title.bind(|value| Widget::text(*value)),
+        Widget::row(vec![
+            Widget::surface("body").grow(2),
+            Widget::text("|").length(1),
+            Widget::list("items", list(3), 0),
+        ]),
+    ]));
+    let mut transcript = crate::Transcript::new();
+    transcript.push_entry("abcde");
+    let mut terminal = Terminal::new(TestBackend::new(15, 7)).unwrap();
+    let render = |panel: &mut Panel,
+                  terminal: &mut Terminal<TestBackend>,
+                  transcript: &mut crate::Transcript| {
+        terminal
+            .draw(|frame| {
+                panel.draw_with(frame, Rect::new(2, 1, 9, 5), |name, area, frame| {
+                    if name == "body" {
+                        transcript.paint(area, frame.buffer_mut());
+                    }
+                });
+            })
+            .unwrap();
+    };
+    render(&mut panel, &mut terminal, &mut transcript);
+    let press = mouse(MouseEventKind::Down(MouseButton::Left), 8, 3);
+    title.set("one\ntwo");
+    // Until draw, the second row is still what the user sees at this location.
+    assert!(matches!(
+        panel.dispatch(&press),
+        Some(PanelEvent::Selected { index: 1, .. })
+    ));
+    render(&mut panel, &mut terminal, &mut transcript);
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(6, 3)].symbol(), "e");
+    assert_eq!(buf[(7, 3)].symbol(), "|");
+    assert!(matches!(
+        panel.dispatch(&press),
+        Some(PanelEvent::Selected { index: 0, .. })
+    ));
+}

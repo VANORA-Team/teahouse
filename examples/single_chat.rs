@@ -8,16 +8,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use teahouse::{
-    FrameClock, Panel, PanelEvent, ScreenMode, TerminalEvents, TerminalOptions, TerminalRuntime,
-    TerminalSession, TerminationSignal, Transcript, Widget,
+    Dispatch, FrameClock, Panel, PanelEvent, ScreenMode, Signal, TerminalEvents, TerminalOptions,
+    TerminalRuntime, TerminalSession, TerminationSignal, Transcript, Widget,
     crossterm::{
         event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
         terminal,
     },
-    ratatui::{
-        layout::{Constraint, Layout},
-        style::{Color, Modifier, Style},
-    },
+    ratatui::style::{Color, Modifier, Style},
 };
 use tokio::sync::mpsc;
 
@@ -27,9 +24,6 @@ and the draft and focus stay where they were while the reply is still arriving."
 
 /// Chunks are the reply split into words, sent with a short delay between them.
 const CHUNK_DELAY: Duration = Duration::from_millis(40);
-
-/// How many rows the panel below the transcript occupies.
-const FORM_ROWS: u16 = 4;
 
 enum Stream {
     Chunk(String),
@@ -44,10 +38,9 @@ async fn main() -> Result<()> {
     };
     let mut transcript = Transcript::new();
     transcript.push_entry("Chat with an assistant that streams its reply.");
-    let mut draft = String::new();
-    let mut status = "Type a message. Enter sends it.".to_owned();
-    let mut panel = Panel::new(view(&draft, &status));
-    let address = panel.root_address();
+    let status = Signal::new("Type a message. Enter sends it.");
+    let mut panel = Panel::new(view(&status));
+    let mut transcript_area = teahouse::ratatui::layout::Rect::default();
     let (tx, mut stream) = mpsc::channel(8);
 
     let signal = TerminationSignal::new()?;
@@ -61,7 +54,6 @@ async fn main() -> Result<()> {
     let mut size = terminal::size()?;
     let mut dirty = true;
     let mut streaming = false;
-    let mut panel_dirty = false;
 
     'chat: loop {
         for event in events.drain()? {
@@ -70,27 +62,35 @@ async fn main() -> Result<()> {
                 dirty = true;
                 continue;
             }
-            // Scrolling keys are handled here so the panel input keeps its editing keys.
-            if let Some(delta) = scroll_delta(&event, transcript_rows(size)) {
-                transcript.scroll_rows(delta, size.0, transcript_rows(size));
-                dirty = true;
-                continue;
-            }
-            let Some(event) = panel.dispatch(&event) else {
-                dirty = true;
-                continue;
+            let action = match panel.route(&event) {
+                Dispatch::Ignored => {
+                    if let Some(delta) = scroll_delta(&event, transcript_area.height) {
+                        transcript.scroll_rows(
+                            delta,
+                            transcript_area.width,
+                            transcript_area.height,
+                        );
+                        dirty = true;
+                    }
+                    continue;
+                }
+                Dispatch::Handled => {
+                    dirty = true;
+                    continue;
+                }
+                Dispatch::Event(action) => action,
             };
-            match event {
-                PanelEvent::Submitted { id, .. } if id == "prompt" => {
+            match action {
+                PanelEvent::Submitted { id, value } if id == "prompt" => {
                     if streaming {
-                        status = "Wait for the reply to finish.".to_owned();
-                    } else if draft.trim().is_empty() {
-                        status = "Type a message first.".to_owned();
+                        status.set("Wait for the reply to finish.");
+                    } else if value.trim().is_empty() {
+                        status.set("Type a message first.");
                     } else {
-                        transcript.push_entry(format!("> {}", draft.trim()));
+                        transcript.push_entry(format!("> {}", value.trim()));
                         transcript.push_chunk("\nassistant: ");
-                        draft.clear();
-                        status = "Streaming reply…".to_owned();
+                        panel.replace(view(&status));
+                        status.set("Streaming reply…");
                         streaming = true;
                         let tx = tx.clone();
                         tokio::spawn(async move {
@@ -104,34 +104,22 @@ async fn main() -> Result<()> {
                         });
                     }
                 }
-                PanelEvent::Changed { id, value } if id == "prompt" => draft = value,
                 PanelEvent::Cancel => break 'chat,
                 _ => {}
             }
-            panel.replace(view(&draft, &status));
-            panel_dirty = false;
-            // The prompt id survives the replacement, so its address stays valid and
-            // the draft keeps its cursor while the reply streams.
-            debug_assert!(panel.accepts(&address));
             dirty = true;
         }
 
         if dirty && clock.is_due(Instant::now()) {
-            if panel_dirty {
-                // Keep the visible panel's click regions until its replacement draws.
-                panel.replace(view(&draft, &status));
-                panel_dirty = false;
-            }
             runtime.draw(
                 &io,
                 size,
                 |_| Vec::new(),
                 |frame| {
-                    let [body, form] =
-                        Layout::vertical([Constraint::Min(0), Constraint::Length(FORM_ROWS)])
-                            .areas(frame.area());
-                    transcript.paint(body, frame.buffer_mut());
-                    panel.draw(frame, form);
+                    panel.draw_with(frame, frame.area(), |_, area, frame| {
+                        transcript_area = area;
+                        transcript.paint(area, frame.buffer_mut());
+                    });
                 },
                 |_| Vec::new(),
             )?;
@@ -145,18 +133,18 @@ async fn main() -> Result<()> {
                     break;
                 }
             }
+            _ = panel.changed(), if !dirty => dirty = true,
             message = stream.recv(), if streaming => {
                 match message {
                     Some(Stream::Chunk(chunk)) => {
                         transcript.push_chunk(chunk);
+                        dirty = true;
                     }
                     Some(Stream::Done) | None => {
                         streaming = false;
-                        status = "Type a message. Enter sends it.".to_owned();
-                        panel_dirty = true;
+                        status.set("Type a message. Enter sends it.");
                     }
                 }
-                dirty = true;
             }
             _ = tokio::time::sleep_until(clock.deadline(Instant::now()).into()), if dirty => {}
             _ = &mut signal => break,
@@ -165,24 +153,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The focused input, a status line, and a key hint.
-fn view(draft: &str, status: &str) -> Widget {
+/// The transcript and its controls share a single layout.
+fn view(status: &Signal<&'static str>) -> Widget {
     let muted = Style::default().fg(Color::DarkGray);
     Widget::column(vec![
-        Widget::input("prompt", draft)
+        Widget::surface("transcript"),
+        Widget::input("prompt", "")
             .placeholder("Message")
             .style(Style::default().add_modifier(Modifier::BOLD)),
-        Widget::text(status.to_owned())
+        status
+            .bind(|text| Widget::text(*text))
             .length(1)
             .style(Style::default().fg(Color::Yellow)),
         Widget::text("Enter Send   PageUp/PageDown Scroll   Esc Quit")
             .length(1)
             .style(muted),
+        Widget::text("").length(1),
     ])
-}
-
-fn transcript_rows(size: (u16, u16)) -> u16 {
-    size.1.saturating_sub(FORM_ROWS)
 }
 
 fn scroll_delta(event: &Event, rows: u16) -> Option<isize> {
