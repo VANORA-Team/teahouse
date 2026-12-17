@@ -98,6 +98,10 @@ let status = Widget::reactive(move || {
   `ComponentWake` that workers can use to request a frame. `unmounted` runs
   when the control leaves the panel, changes type or the panel is dropped.
   `Panel::component` and `component_mut` provide typed access to the instance.
+- `Editor::new(text)` takes the initial draft. It wraps by grapheme, accepts
+  multiline pastes as one edit and reports changes through `PanelEvent`.
+  Ctrl+Enter submits when the terminal distinguishes it from Enter. Hosts can
+  also read `Editor::text()` directly. The selection is a UTF-8 byte range.
 - `TerminalCapabilities::detect()` reads environment hints. After entering a
   session, use `session.capabilities()` for the keyboard negotiation result
   and cell size where available. Optional graphics and hyperlink protocols

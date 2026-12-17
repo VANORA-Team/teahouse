@@ -395,6 +395,44 @@ fn a_capped_middle_pane_preserves_equal_outer_weights() {
     assert_eq!(widths, [14, 2, 14]);
 }
 
+// A client that owns a worker must be able to cancel it and retire its wake
+// handle even if a different control immediately reuses the same id.
+#[tokio::test]
+async fn retained_components_keep_edits_and_retire_their_workers() {
+    use std::sync::mpsc;
+    struct Worker {
+        start: mpsc::Sender<ComponentWake>,
+        stop: mpsc::Sender<()>,
+    }
+    impl Component for Worker {
+        fn mounted(&mut self, wake: ComponentWake) {
+            self.start.send(wake).unwrap();
+        }
+        fn unmounted(&mut self) {
+            self.stop.send(()).unwrap();
+        }
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+    }
+    let (start, handle) = mpsc::channel();
+    let (stop, closed) = mpsc::channel();
+    let mut panel = Panel::new(Widget::component("view", Worker { start, stop }));
+    let wake = handle.try_recv().unwrap();
+    assert!(wake.invalidate());
+    panel.changed().await;
+    let address = panel.address("view").unwrap();
+    let editor = || Widget::component("view", crate::Editor::new(""));
+    panel.replace(editor());
+    assert!(closed.try_recv().is_ok());
+    assert!(!wake.invalidate());
+    assert!(!panel.accepts(&address));
+    panel.dispatch(&Event::Paste("草稿".into()));
+    panel.replace(Widget::row(vec![Widget::text("label"), editor()]));
+    assert_eq!(
+        panel.component::<crate::Editor>("view").unwrap().text(),
+        "草稿"
+    );
+}
+
 // A theme swap must take effect on retained widgets and keep local overrides.
 #[test]
 fn semantic_palette_follows_depth_and_preserves_explicit_child_styles() {
