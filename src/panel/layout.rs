@@ -1,5 +1,7 @@
 //! Cell allocation shared by ordinary containers and scrollable documents.
 
+use std::sync::{Arc, Mutex};
+
 use ratatui::widgets::Padding;
 
 use super::{Bounds, ComponentState, Direction, Kind, Size, Widget, as_offset, reveal_row};
@@ -25,6 +27,7 @@ impl Limits {
 pub(super) struct Spacing {
     gap: u16,
     padding: Padding,
+    cache: Mutex<Option<CachedLayout>>,
 }
 
 impl Widget {
@@ -69,36 +72,38 @@ impl Widget {
     }
 
     pub(super) fn natural_height(&self) -> usize {
-        let rows = match &self.kind {
-            Kind::Text(text) => text.height(),
-            Kind::Input { .. } | Kind::Surface(_) => 1,
-            Kind::Bound { body, .. } => body.natural_height(),
-            Kind::Container {
-                direction,
-                children,
-                spacing,
-            } => {
-                let content = match direction {
-                    Direction::Vertical => children.iter().map(Self::intrinsic_height).fold(
-                        children
-                            .len()
-                            .saturating_sub(1)
-                            .saturating_mul(spacing.gap.into()),
-                        usize::saturating_add,
-                    ),
-                    Direction::Horizontal => {
-                        children.iter().map(Self::natural_height).max().unwrap_or(0)
-                    }
-                };
-                content
-                    .saturating_add(spacing.padding.top.into())
-                    .saturating_add(spacing.padding.bottom.into())
-            }
-            Kind::List { items, .. } => items.len().max(1),
-            Kind::Scroll { content, .. } => content.natural_height(),
-            Kind::Popup { height, .. } => (*height).into(),
-        };
-        self.height.constrain(rows)
+        *self.measured.get_or_init(|| {
+            let rows = match &self.kind {
+                Kind::Text(text) => text.height(),
+                Kind::Input { .. } | Kind::Surface(_) => 1,
+                Kind::Bound { body, .. } => body.natural_height(),
+                Kind::Container {
+                    direction,
+                    children,
+                    spacing,
+                } => {
+                    let content = match direction {
+                        Direction::Vertical => children.iter().map(Self::intrinsic_height).fold(
+                            children
+                                .len()
+                                .saturating_sub(1)
+                                .saturating_mul(spacing.gap.into()),
+                            usize::saturating_add,
+                        ),
+                        Direction::Horizontal => {
+                            children.iter().map(Self::natural_height).max().unwrap_or(0)
+                        }
+                    };
+                    content
+                        .saturating_add(spacing.padding.top.into())
+                        .saturating_add(spacing.padding.bottom.into())
+                }
+                Kind::List { items, .. } => items.len().max(1),
+                Kind::Scroll { content, .. } => content.natural_height(),
+                Kind::Popup { height, .. } => (*height).into(),
+            };
+            self.height.constrain(rows)
+        })
     }
 
     fn intrinsic_height(&self) -> usize {
@@ -208,7 +213,20 @@ impl Slot {
     }
 }
 
+// Cache lengths, not absolute rectangles. Moving a pane or scrolling its
+// parent changes the origin but leaves its child allocation intact.
+struct CachedLayout {
+    capacity: usize,
+    intrinsic: bool,
+    gap: usize,
+    lengths: Arc<[usize]>,
+}
+
 impl Spacing {
+    pub(super) fn invalidate(&mut self) {
+        *self.cache.get_mut().unwrap() = None;
+    }
+
     pub(super) fn layout(
         &self,
         direction: Direction,
@@ -230,9 +248,45 @@ impl Spacing {
             Direction::Horizontal => usize::from(bounds.width),
             Direction::Vertical => bounds.height,
         };
+        let mut cache = self.cache.lock().unwrap();
+        let intrinsic = bounds.intrinsic;
+        let layout = match &*cache {
+            Some(cached) if cached.capacity == capacity && cached.intrinsic == intrinsic => cached,
+            _ => cache.insert(self.allocate(direction, children, capacity, intrinsic)),
+        };
+        let lengths = Arc::clone(&layout.lengths);
+        let gap = layout.gap;
+        drop(cache);
+        let mut used = 0;
+        (0..lengths.len()).map(move |index| {
+            let length = lengths[index].min(capacity - used);
+            let child = match direction {
+                Direction::Horizontal => Bounds {
+                    x: bounds.x.saturating_add(used as u16),
+                    width: length as u16,
+                    ..bounds
+                },
+                Direction::Vertical => Bounds {
+                    y: bounds.y.saturating_add(as_offset(used)),
+                    height: length,
+                    ..bounds
+                },
+            };
+            used = (used + length).saturating_add(gap).min(capacity);
+            child
+        })
+    }
+
+    fn allocate(
+        &self,
+        direction: Direction,
+        children: &[Widget],
+        capacity: usize,
+        intrinsic: bool,
+    ) -> CachedLayout {
         let mut slots: Vec<_> = children
             .iter()
-            .map(|child| child.allocation(direction, bounds.intrinsic))
+            .map(|child| child.allocation(direction, intrinsic))
             .collect();
         let mut free = slots
             .iter()
@@ -275,23 +329,11 @@ impl Spacing {
                 weight -= slot.weight;
             }
         }
-        let mut used = 0;
-        slots.into_iter().map(move |slot| {
-            let length = slot.length.min(capacity - used);
-            let child = match direction {
-                Direction::Horizontal => Bounds {
-                    x: bounds.x.saturating_add(used as u16),
-                    width: length as u16,
-                    ..bounds
-                },
-                Direction::Vertical => Bounds {
-                    y: bounds.y.saturating_add(as_offset(used)),
-                    height: length,
-                    ..bounds
-                },
-            };
-            used = (used + length).saturating_add(gap).min(capacity);
-            child
-        })
+        CachedLayout {
+            capacity,
+            intrinsic,
+            gap,
+            lengths: slots.into_iter().map(|slot| slot.length).collect(),
+        }
     }
 }

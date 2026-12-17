@@ -98,6 +98,7 @@ pub struct Widget {
     height: Limits,
     style: Style,
     highlight: Style,
+    measured: std::sync::OnceLock<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +163,7 @@ impl Widget {
             width: Limits::default(),
             height: Limits::default(),
             style: Style::default(),
+            measured: Default::default(),
             highlight: Style::default().add_modifier(Modifier::REVERSED),
         }
     }
@@ -490,7 +492,7 @@ impl Panel {
             states: &mut HashMap<String, ComponentState>,
             visited: &mut HashSet<String>,
             path: &mut Vec<usize>,
-        ) {
+        ) -> bool {
             if let Kind::Bound { refresh, body } = &mut widget.kind
                 && let Some(next) = refresh(invalidation)
             {
@@ -515,11 +517,19 @@ impl Panel {
                     state.follow_selection = true;
                 }
             }
+            let mut changed = replaced;
             for (index, child) in widget.children_mut().iter_mut().enumerate() {
                 path.push(index);
-                visit(child, invalidation, replaced, order, states, visited, path);
+                changed |= visit(child, invalidation, replaced, order, states, visited, path);
                 path.pop();
             }
+            if changed {
+                widget.measured.take();
+                if let Kind::Container { spacing, .. } = &mut widget.kind {
+                    spacing.invalidate();
+                }
+            }
+            changed
         }
 
         self.focus_order.clear();

@@ -73,7 +73,9 @@ until the next draw.
 Use `Widget::reactive` to follow all signals and memos read during a build.
 `Memo::new` and `Signal::map` cache a derived value until a dependency changes.
 Only reads on the chosen branch are tracked. A new build replaces the old
-subscriptions.
+subscriptions. A changed subtree invalidates its enclosing layout, while
+unaffected containers can reuse their measurements. The panel still paints
+each visible widget into the current Ratatui frame.
 
 ```rust
 use teahouse::{Signal, Widget};
