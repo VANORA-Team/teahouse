@@ -391,8 +391,10 @@ impl<E: TerminalEffects> TerminalSession<E> {
                 |support| support == KeyboardSupport::Legacy,
             );
             if use_legacy {
-                if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
-                    restore_terminal(tui_mode, keyboard_enhancement_pushed, false, &[]);
+                // Xterm normally sends CSI 27;modifier;key~, which Crossterm 0.29 drops.
+                // Request CSI-u before enabling modified keys, including Ctrl+J and Ctrl+B.
+                if let Err(error) = execute!(stdout, Print("\x1b[>4;1f\x1b[>4;2m")) {
+                    restore_terminal(tui_mode, keyboard_enhancement_pushed, true, &[]);
                     return Err(error).context("enable modifyOtherKeys fallback");
                 }
                 modify_other_keys_active = true;
@@ -472,7 +474,7 @@ fn restore_terminal(
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     }
     if modify_other_keys_active {
-        let _ = execute!(stdout, Print("\x1b[>4;0m"));
+        let _ = execute!(stdout, Print("\x1b[>4;0m\x1b[>4f"));
     }
     let _ = execute!(stdout, ResetColor);
     let _ = execute!(stdout, Show);
@@ -769,7 +771,8 @@ fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
 fn decode_plain_pending_key(pending: &mut VecDeque<u8>) -> Option<KeyEvent> {
     let first = *pending.front()?;
     let key = match first {
-        b'\r' | b'\n' => {
+        // In raw mode LF is Ctrl+J. Only CR is an unmodified Enter.
+        b'\r' => {
             pending.pop_front();
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         }
@@ -889,6 +892,10 @@ fn decode_csi_key(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
             KeyCode::BackTab,
             decode_csi_modifiers(second) | KeyModifiers::SHIFT,
         )),
+        b'~' if first == Some(27) && parts.len() == 3 => {
+            // A startup query may have buffered input in xterm's original format.
+            modified_key(parse_csi_part(parts[2])?, second?)
+        }
         b'~' => {
             let code = match first? {
                 1 | 7 => KeyCode::Home,
@@ -904,20 +911,22 @@ fn decode_csi_key(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
             };
             Some(KeyEvent::new(code, decode_csi_modifiers(second)))
         }
-        b'u' => {
-            let codepoint = first?;
-            let modifiers = decode_csi_modifiers(second);
-            let code = match codepoint {
-                9 => KeyCode::Tab,
-                13 => KeyCode::Enter,
-                27 => KeyCode::Esc,
-                127 => KeyCode::Backspace,
-                cp => KeyCode::Char(char::from_u32(cp)?),
-            };
-            Some(KeyEvent::new(code, modifiers))
-        }
+        b'u' => modified_key(first?, second.unwrap_or(1)),
         _ => None,
     }
+}
+
+fn modified_key(codepoint: u32, modifier: u32) -> Option<KeyEvent> {
+    let modifiers = decode_csi_modifiers(Some(modifier));
+    let code = match codepoint {
+        9 if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+        9 => KeyCode::Tab,
+        13 => KeyCode::Enter,
+        27 => KeyCode::Esc,
+        127 => KeyCode::Backspace,
+        cp => KeyCode::Char(char::from_u32(cp)?),
+    };
+    Some(KeyEvent::new(code, modifiers))
 }
 
 fn decode_ss3_key(code: u8) -> Option<KeyEvent> {
@@ -1402,6 +1411,20 @@ mod tests {
                 Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
                 Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
                 Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ]
+        );
+
+        // Input buffered during negotiation must reach the application like live raw input.
+        let mut startup = VecDeque::from(b"\n\r\x1b[27;5;98~\x1b[27;2;13~\x1b[9;2u".to_vec());
+        let (_, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            drain_terminal_events(&mut VecDeque::new(), &mut startup, &rx).unwrap(),
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
             ]
         );
 

@@ -53,6 +53,10 @@ and use Page Up and Page Down to scroll the transcript.
   from `TerminalEvents::drain` and wait on `TerminalEvents::notified` alongside
   application events and the next `FrameClock` deadline. A dirty frame is eligible
   at most once every 16 ms.
+- On Unix, Teahouse requests CSI-u encoding when falling back to xterm's
+  `modifyOtherKeys`. On terminals that support `formatOtherKeys`, this keeps
+  modified keys such as Shift+Enter distinct from Enter. Other terminals and
+  multiplexers may still send identical bytes for those keys.
 - A paste always arrives as one `Event::Paste`. Crossterm reports one only for a
   bracketed paste on Unix; Windows Terminal types a paste into the console as one
   key per character. `TerminalEvents` folds a run of text keys that arrive faster
