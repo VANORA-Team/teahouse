@@ -1,0 +1,297 @@
+//! Cell allocation shared by ordinary containers and scrollable documents.
+
+use ratatui::widgets::Padding;
+
+use super::{Bounds, ComponentState, Direction, Kind, Size, Widget, as_offset, reveal_row};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Limits {
+    min: u16,
+    max: Option<u16>,
+}
+
+impl Limits {
+    fn ceiling(self) -> usize {
+        self.max
+            .map_or(usize::MAX, |max| usize::from(max.max(self.min)))
+    }
+
+    fn constrain(self, cells: usize) -> usize {
+        cells.clamp(self.min.into(), self.ceiling())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Spacing {
+    gap: u16,
+    padding: Padding,
+}
+
+impl Widget {
+    /// Request a minimum width in a row, subject to the available space.
+    pub fn min_width(mut self, cells: u16) -> Self {
+        self.width.min = cells;
+        self
+    }
+
+    /// Cap this widget's width. A larger minimum takes precedence.
+    pub fn max_width(mut self, cells: u16) -> Self {
+        self.width.max = Some(cells);
+        self
+    }
+
+    /// Request a minimum height in a column, subject to the available space.
+    pub fn min_height(mut self, cells: u16) -> Self {
+        self.height.min = cells;
+        self
+    }
+
+    /// Cap this widget's height. A larger minimum takes precedence.
+    pub fn max_height(mut self, cells: u16) -> Self {
+        self.height.max = Some(cells);
+        self
+    }
+
+    /// Set the preferred gap between adjacent children of a row or column.
+    pub fn gap(mut self, cells: u16) -> Self {
+        if let Kind::Container { spacing, .. } = &mut self.kind {
+            spacing.gap = cells;
+        }
+        self
+    }
+
+    /// Inset a row or column's children inside its allocated rectangle.
+    pub fn padding(mut self, padding: Padding) -> Self {
+        if let Kind::Container { spacing, .. } = &mut self.kind {
+            spacing.padding = padding;
+        }
+        self
+    }
+
+    pub(super) fn natural_height(&self) -> usize {
+        let rows = match &self.kind {
+            Kind::Text(text) => text.height(),
+            Kind::Input { .. } | Kind::Surface(_) => 1,
+            Kind::Bound { body, .. } => body.natural_height(),
+            Kind::Container {
+                direction,
+                children,
+                spacing,
+            } => {
+                let content = match direction {
+                    Direction::Vertical => children.iter().map(Self::intrinsic_height).fold(
+                        children
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_mul(spacing.gap.into()),
+                        usize::saturating_add,
+                    ),
+                    Direction::Horizontal => {
+                        children.iter().map(Self::natural_height).max().unwrap_or(0)
+                    }
+                };
+                content
+                    .saturating_add(spacing.padding.top.into())
+                    .saturating_add(spacing.padding.bottom.into())
+            }
+            Kind::List { items, .. } => items.len().max(1),
+            Kind::Scroll { content, .. } => content.natural_height(),
+            Kind::Popup { height, .. } => (*height).into(),
+        };
+        self.height.constrain(rows)
+    }
+
+    fn intrinsic_height(&self) -> usize {
+        self.height.constrain(match (&self.size, &self.kind) {
+            (Size::Fixed(cells), _) => usize::from(*cells),
+            (Size::Auto, Kind::Bound { body, .. }) => body.intrinsic_height(),
+            _ => self.natural_height(),
+        })
+    }
+
+    fn allocation(&self, axis: Direction, intrinsic: bool) -> Slot {
+        // A scrolling column has no finite amount of extra height to divide.
+        if intrinsic && matches!(axis, Direction::Vertical) {
+            return Slot::fixed(self.intrinsic_height());
+        }
+        let limits = match axis {
+            Direction::Horizontal => self.width,
+            Direction::Vertical => self.height,
+        };
+        let mut slot = match self.size {
+            Size::Fixed(cells) => Slot::fixed(cells.into()),
+            Size::Grow(weight) => Slot::flexible(weight),
+            Size::Auto => match (&self.kind, axis) {
+                (Kind::Bound { body, .. }, _) => body.allocation(axis, intrinsic),
+                (Kind::Text(text), Direction::Vertical) => Slot::fixed(text.height()),
+                (Kind::Input { .. }, Direction::Vertical) => Slot::fixed(1),
+                _ => Slot::flexible(1),
+            },
+        };
+        slot.length = limits.constrain(slot.length);
+        slot.cap = if slot.weight == 0 {
+            slot.length
+        } else {
+            slot.cap.min(limits.ceiling()).max(slot.length)
+        };
+        slot
+    }
+
+    // Measure the focused row before painting, including children currently
+    // outside the clip. The nearest scroll region owns the reveal operation.
+    pub(super) fn focus_row(
+        &self,
+        path: &[usize],
+        bounds: Bounds,
+        state: &ComponentState,
+    ) -> Option<usize> {
+        let bounds = self.limit_bounds(bounds);
+        if bounds.height == 0 || bounds.width == 0 {
+            return None;
+        }
+        if let Some((&index, rest)) = path.split_first() {
+            let region = match &self.kind {
+                Kind::Container {
+                    direction,
+                    children,
+                    spacing,
+                } => spacing.layout(*direction, children, bounds).nth(index)?,
+                Kind::Bound { .. } => bounds,
+                _ => return None,
+            };
+            return self.children()[index].focus_row(rest, region, state);
+        }
+        let start = usize::try_from(bounds.y).ok()?;
+        match &self.kind {
+            Kind::Input { .. } => Some(start),
+            Kind::List {
+                selected, items, ..
+            } if state.follow_selection && !items.is_empty() => {
+                let offset = reveal_row(state.offset, *selected, bounds.height)
+                    .min(items.len().saturating_sub(bounds.height));
+                Some(start.saturating_add(*selected - offset))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn limit_bounds(&self, mut bounds: Bounds) -> Bounds {
+        bounds.width = bounds
+            .width
+            .min(self.width.ceiling().min(u16::MAX as usize) as u16);
+        bounds.height = bounds.height.min(self.height.ceiling());
+        bounds
+    }
+}
+
+struct Slot {
+    length: usize,
+    cap: usize,
+    weight: u64,
+}
+
+impl Slot {
+    fn fixed(length: usize) -> Self {
+        Self {
+            length,
+            cap: length,
+            weight: 0,
+        }
+    }
+
+    fn flexible(weight: u16) -> Self {
+        Self {
+            length: 0,
+            cap: usize::MAX,
+            weight: weight.into(),
+        }
+    }
+}
+
+impl Spacing {
+    pub(super) fn layout(
+        &self,
+        direction: Direction,
+        children: &[Widget],
+        mut bounds: Bounds,
+    ) -> impl Iterator<Item = Bounds> {
+        let pad = self.padding;
+        bounds.x = bounds.x.saturating_add(pad.left);
+        bounds.y = bounds.y.saturating_add(pad.top.into());
+        bounds.width = bounds
+            .width
+            .saturating_sub(pad.left)
+            .saturating_sub(pad.right);
+        bounds.height = bounds
+            .height
+            .saturating_sub(pad.top.into())
+            .saturating_sub(pad.bottom.into());
+        let capacity = match direction {
+            Direction::Horizontal => usize::from(bounds.width),
+            Direction::Vertical => bounds.height,
+        };
+        let mut slots: Vec<_> = children
+            .iter()
+            .map(|child| child.allocation(direction, bounds.intrinsic))
+            .collect();
+        let mut free = slots
+            .iter()
+            .fold(capacity, |n, slot| n.saturating_sub(slot.length));
+        let gaps = children.len().saturating_sub(1);
+        let gap = usize::from(self.gap).min(free / gaps.max(1));
+        free -= gap * gaps;
+        // Freeze capped panes before distributing the rest. Otherwise a cap
+        // late in the row would benefit only the siblings that follow it.
+        let mut weight: u64 = slots.iter().map(|slot| slot.weight).sum();
+        while weight > 0 && free > 0 {
+            let before = weight;
+            for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
+                let remaining = slot.cap - slot.length;
+                if remaining <= (free as u64 * slot.weight / weight) as usize {
+                    free -= remaining;
+                    weight -= slot.weight;
+                    slot.length = slot.cap;
+                    slot.weight = 0;
+                }
+            }
+            if weight == before {
+                break;
+            }
+        }
+        // Preserve the original rounding order for unconstrained layouts.
+        let mut remainder = 0;
+        let constrained = slots
+            .iter()
+            .any(|slot| slot.weight > 0 && slot.cap != usize::MAX);
+        for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
+            let numerator = free as u64 * slot.weight + remainder;
+            let extra = (numerator / weight) as usize;
+            slot.length += extra;
+            if constrained {
+                // Bound rounding to one extra cell per pane to respect every cap.
+                remainder = numerator % weight;
+            } else {
+                free -= extra;
+                weight -= slot.weight;
+            }
+        }
+        let mut used = 0;
+        slots.into_iter().map(move |slot| {
+            let length = slot.length.min(capacity - used);
+            let child = match direction {
+                Direction::Horizontal => Bounds {
+                    x: bounds.x.saturating_add(used as u16),
+                    width: length as u16,
+                    ..bounds
+                },
+                Direction::Vertical => Bounds {
+                    y: bounds.y.saturating_add(as_offset(used)),
+                    height: length,
+                    ..bounds
+                },
+            };
+            used = (used + length).saturating_add(gap).min(capacity);
+            child
+        })
+    }
+}

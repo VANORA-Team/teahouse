@@ -18,7 +18,7 @@ use teahouse::{
         terminal,
     },
     ratatui::{
-        layout::{Constraint, Layout},
+        layout::Rect,
         style::{Color, Modifier, Style},
     },
 };
@@ -109,6 +109,7 @@ async fn main() -> Result<()> {
     let mut clock = FrameClock::new();
     let mut size = terminal::size()?;
     let mut pending = VecDeque::new();
+    let mut monitor = Rect::default();
     let mut dirty = true;
     let mut panel_dirty = false;
 
@@ -119,13 +120,11 @@ async fn main() -> Result<()> {
                 dirty = true;
                 continue;
             }
-            if let Some(delta) = scroll_delta(&event, monitor_rows(size)) {
+            if let Some(delta) = scroll_delta(&event, monitor.height) {
                 if let Some(session) = sessions.iter_mut().find(|session| session.id == selected) {
-                    session.transcript.scroll_rows(
-                        delta,
-                        size.0.saturating_sub(LIST_WIDTH),
-                        monitor_rows(size),
-                    );
+                    session
+                        .transcript
+                        .scroll_rows(delta, monitor.width, monitor.height);
                 }
                 dirty = true;
                 continue;
@@ -174,16 +173,15 @@ async fn main() -> Result<()> {
                 size,
                 |_| Vec::new(),
                 |frame| {
-                    let [list, monitor] =
-                        Layout::horizontal([Constraint::Length(LIST_WIDTH), Constraint::Min(0)])
-                            .areas(frame.area());
-                    panel.draw(frame, list);
-                    // `paint` follows the newest rows on its own; no scroll call needed.
-                    if let Some(session) =
-                        sessions.iter_mut().find(|session| session.id == selected)
-                    {
-                        session.transcript.paint(monitor, frame.buffer_mut());
-                    }
+                    monitor = Rect::default();
+                    panel.draw_with(frame, frame.area(), |_, area, frame| {
+                        monitor = area;
+                        if let Some(session) =
+                            sessions.iter_mut().find(|session| session.id == selected)
+                        {
+                            session.transcript.paint(area, frame.buffer_mut());
+                        }
+                    });
                 },
                 |_| Vec::new(),
             )?;
@@ -269,7 +267,7 @@ fn view(sessions: &[Session], selected: usize, filter: &str) -> Widget {
             ListItem::new(session.id.to_string(), format!("{marker} {}", session.name))
         })
         .collect();
-    Widget::column(vec![
+    let sidebar = Widget::column(vec![
         Widget::text(format!("{} of {} sessions", visible.len(), sessions.len()))
             .length(1)
             .style(Style::default().add_modifier(Modifier::BOLD)),
@@ -284,10 +282,9 @@ fn view(sessions: &[Session], selected: usize, filter: &str) -> Widget {
             .length(1)
             .style(Style::default().fg(Color::DarkGray)),
     ])
-}
-
-fn monitor_rows(size: (u16, u16)) -> u16 {
-    size.1.max(1)
+    .min_width(8)
+    .max_width(LIST_WIDTH);
+    Widget::row(vec![sidebar, Widget::surface("monitor").min_width(8)])
 }
 
 fn scroll_delta(event: &Event, rows: u16) -> Option<isize> {

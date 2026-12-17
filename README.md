@@ -103,6 +103,13 @@ until the next draw.
   sets a relative share of the remaining space. For example, two siblings with
   weights 2 and 1 divide nine free columns into six and three. A vertical scroll
   region measures its content at natural height.
+- Use `min_width` and `max_width` in a row or `min_height` and `max_height`
+  in a column. A container reserves fixed sizes and minima, reduces its `gap`
+  if necessary, then shares the remaining space by weight. A capped pane returns
+  its excess to the other flexible panes. If the minima alone exceed the space,
+  children are clipped in order. `padding` takes a Ratatui `Padding` and insets
+  a container's children. For example, `Widget::row(vec![sidebar.max_width(18),
+  document.min_width(12)]).gap(1)` keeps the sidebar at most 18 columns wide.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
   cycle through visible controls. The focused control handles editing and
   navigation. The panel emits change, selection, submit, and cancel events.
@@ -115,6 +122,9 @@ until the next draw.
   `PanelEvent` as `dispatch`. Single-line inputs and ordinary lists leave
   modified shortcuts such as Ctrl+Tab and Shift+Enter to the application
   when the terminal distinguishes them.
+- Lists keep the selection in view across resizes. A scroll region also follows
+  a focused editor or list as the surrounding layout changes. Scrolling with
+  the wheel lets you browse independently until you navigate or select again.
   A fully clipped control keeps its draft and cursor but receives no keyboard
   or paste input. Focus resumes when the control reappears unless you moved it.
 - For streamed plain text, use a `Transcript`. `push_entry` appends a complete

@@ -177,6 +177,12 @@ fn scroll_clips_a_nested_list_and_handles_large_documents() {
         panel.dispatch(&click),
         Some(PanelEvent::Selected { index: 69_999, .. })
     ));
+    let smaller = paint(&mut panel, 20, 2);
+    assert!(
+        smaller.backend().buffer()[(0, 1)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
     assert!(matches!(
         panel.dispatch(&key(KeyCode::Home)),
         Some(PanelEvent::Selected { index: 0, .. })
@@ -315,4 +321,76 @@ fn surfaces_and_list_hits_follow_weighted_layout_and_signal_updates() {
         panel.dispatch(&press),
         Some(PanelEvent::Selected { index: 0, .. })
     ));
+}
+
+// A capped pane returns its unused share to the document. At narrow widths
+// gaps collapse before either pane loses its requested minimum.
+#[test]
+fn constrained_panes_share_available_space_and_leave_gaps_unclickable() {
+    let mut panel = Panel::new(
+        Widget::row(vec![
+            Widget::surface("body").min_width(3),
+            Widget::list("results", list(4), 0)
+                .min_width(4)
+                .max_width(5),
+        ])
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .gap(2),
+    );
+    for (width, document_width, list_start) in [(20, 11, 14), (9, 3, 4)] {
+        let mut screen = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        let mut document = None;
+        screen
+            .draw(|frame| panel.draw_with(frame, frame.area(), |_, rect, _| document = Some(rect)))
+            .unwrap();
+        assert_eq!(document, Some(Rect::new(1, 0, document_width, 3)));
+        let click = |x| mouse(MouseEventKind::Down(MouseButton::Left), x, 1);
+        assert_eq!(panel.route(&click(list_start - 1)), Dispatch::Ignored);
+        assert!(matches!(
+            panel.dispatch(&click(list_start)),
+            Some(PanelEvent::Selected { index: 1, .. })
+        ));
+    }
+}
+
+// Scrolling must measure the same vertical insets and constraints that are painted.
+#[test]
+fn scrolled_form_reveals_the_editor_after_a_bound_header_grows() {
+    let title = Signal::new("Title");
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            title.bind(|text| Widget::text(*text).min_height(2).max_height(3)),
+            Widget::input("search", "abcd"),
+        ])
+        .gap(1)
+        .padding(ratatui::widgets::Padding::vertical(1)),
+    ));
+    let screen = paint(&mut panel, 10, 5);
+    assert_eq!(screen.backend().buffer()[(0, 4)].symbol(), "a");
+    panel.dispatch(&key(KeyCode::Tab));
+    title.set("one\ntwo\nthree\nfour");
+    let screen = paint(&mut panel, 10, 5);
+    assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "o");
+    assert_eq!(screen.backend().buffer()[(0, 4)].symbol(), "a");
+    panel.dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 4));
+    assert!(
+        matches!(panel.dispatch(&key(KeyCode::Char('!'))), Some(PanelEvent::Changed {value, ..}) if value == "a!bcd")
+    );
+}
+
+// A cap in the middle must not give the last pane all of the excess.
+#[test]
+fn a_capped_middle_pane_preserves_equal_outer_weights() {
+    let mut panel = Panel::new(Widget::row(vec![
+        Widget::surface("left"),
+        Widget::surface("center").max_width(2),
+        Widget::surface("right"),
+    ]));
+    let mut screen = Terminal::new(TestBackend::new(30, 1)).unwrap();
+    let mut widths = Vec::new();
+    screen
+        .draw(|frame| panel.draw_with(frame, frame.area(), |_, rect, _| widths.push(rect.width)))
+        .unwrap();
+    assert_eq!(widths, [14, 2, 14]);
 }

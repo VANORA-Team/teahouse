@@ -22,7 +22,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::grapheme_width;
 
+mod layout;
 mod signal;
+use layout::{Limits, Spacing};
 use signal::Invalidation;
 pub use signal::Signal;
 
@@ -92,6 +94,8 @@ impl ListItem {
 pub struct Widget {
     kind: Kind,
     size: Size,
+    width: Limits,
+    height: Limits,
     style: Style,
     highlight: Style,
 }
@@ -101,11 +105,6 @@ enum Size {
     Auto,
     Fixed(u16),
     Grow(u16),
-}
-
-enum Allocation {
-    Cells(usize),
-    Share(u16),
 }
 
 enum Kind {
@@ -118,6 +117,7 @@ enum Kind {
     Container {
         direction: Direction,
         children: Vec<Widget>,
+        spacing: Spacing,
     },
     Input {
         id: String,
@@ -159,6 +159,8 @@ impl Widget {
         Self {
             kind,
             size: Size::Auto,
+            width: Limits::default(),
+            height: Limits::default(),
             style: Style::default(),
             highlight: Style::default().add_modifier(Modifier::REVERSED),
         }
@@ -179,6 +181,7 @@ impl Widget {
         Self::new(Kind::Container {
             direction: Direction::Vertical,
             children,
+            spacing: Spacing::default(),
         })
     }
 
@@ -186,6 +189,7 @@ impl Widget {
         Self::new(Kind::Container {
             direction: Direction::Horizontal,
             children,
+            spacing: Spacing::default(),
         })
     }
 
@@ -289,55 +293,6 @@ impl Widget {
     fn find_mut(&mut self, path: &[usize]) -> &mut Self {
         path.iter()
             .fold(self, |widget, &index| &mut widget.children_mut()[index])
-    }
-
-    fn natural_height(&self) -> usize {
-        match &self.kind {
-            Kind::Text(text) => text.height(),
-            Kind::Input { .. } | Kind::Surface(_) => 1,
-            Kind::Bound { body, .. } => body.natural_height(),
-            Kind::Container {
-                direction: Direction::Vertical,
-                children,
-            } => children
-                .iter()
-                .map(Self::intrinsic_height)
-                .fold(0, usize::saturating_add),
-            Kind::Container { children, .. } => {
-                children.iter().map(Self::natural_height).max().unwrap_or(0)
-            }
-            Kind::List { items, .. } => items.len().max(1),
-            Kind::Scroll { content, .. } => content.natural_height(),
-            Kind::Popup { height, .. } => (*height).into(),
-        }
-    }
-
-    fn intrinsic_height(&self) -> usize {
-        match self.size {
-            Size::Fixed(cells) => usize::from(cells),
-            Size::Auto => match &self.kind {
-                Kind::Bound { body, .. } => body.intrinsic_height(),
-                _ => self.natural_height(),
-            },
-            _ => self.natural_height(),
-        }
-    }
-
-    fn axis_size(&self, direction: Direction, intrinsic: bool) -> Allocation {
-        // A scrolling column has no finite amount of extra height to divide.
-        if intrinsic && matches!(direction, Direction::Vertical) {
-            return Allocation::Cells(self.intrinsic_height());
-        }
-        match self.size {
-            Size::Fixed(cells) => Allocation::Cells(cells.into()),
-            Size::Grow(weight) => Allocation::Share(weight),
-            Size::Auto => match (&self.kind, direction) {
-                (Kind::Bound { body, .. }, _) => body.axis_size(direction, intrinsic),
-                (Kind::Text(text), Direction::Vertical) => Allocation::Cells(text.height()),
-                (Kind::Input { .. }, Direction::Vertical) => Allocation::Cells(1),
-                _ => Allocation::Share(1),
-            },
-        }
     }
 }
 
@@ -454,6 +409,12 @@ impl Bounds {
     }
 }
 
+fn reveal_row(offset: usize, row: usize, viewport: usize) -> usize {
+    offset
+        .min(row)
+        .max(row.saturating_add(1).saturating_sub(viewport))
+}
+
 fn as_offset(rows: usize) -> i64 {
     i64::try_from(rows).unwrap_or(i64::MAX)
 }
@@ -467,7 +428,6 @@ struct Hit {
     content_start: usize,
     viewport: usize,
     content_length: usize,
-    inherited_scroll: bool,
 }
 
 impl Hit {
@@ -584,7 +544,25 @@ impl Panel {
             return false;
         }
         self.focus = Some(id.to_owned());
+        self.follow_focus();
         true
+    }
+
+    // A wheel gesture detaches the viewport until the user moves focus or
+    // navigates the list. Only enclosing scroll regions should follow it.
+    fn follow_focus(&mut self) {
+        let Some(id) = &self.focus else { return };
+        let path = self.components[id].path.clone();
+        let mut widget = &self.root;
+        for index in path {
+            if let Kind::Scroll { id, .. } = &widget.kind {
+                self.components
+                    .get_mut(id)
+                    .expect("mounted scroll")
+                    .follow_selection = true;
+            }
+            widget = &widget.children()[index];
+        }
     }
 
     pub fn focused(&self) -> Option<&str> {
@@ -630,6 +608,9 @@ impl Panel {
         }
         *selected = index;
         state.follow_selection = true;
+        if self.focus.as_deref() == Some(id) {
+            self.follow_focus();
+        }
         true
     }
 
@@ -713,10 +694,9 @@ impl Panel {
         if let Some(key) = key {
             // Reserve modified commands for the host. Shift is part of ordinary
             // text entry and reverse tabbing on both legacy and enhanced terminals.
-            if !key.modifiers.is_empty()
-                && !(key.modifiers == KeyModifiers::SHIFT
-                    && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab))
-            {
+            let shifted_text_or_tab = key.modifiers == KeyModifiers::SHIFT
+                && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab);
+            if !key.modifiers.is_empty() && !shifted_text_or_tab {
                 return Dispatch::Ignored;
             }
             match key.code {
@@ -781,6 +761,7 @@ impl Panel {
                 };
                 state.follow_selection = true;
                 if next == *selected {
+                    self.follow_focus();
                     return Dispatch::Handled;
                 }
                 *selected = next;
@@ -789,32 +770,7 @@ impl Panel {
                     index: next,
                     item: items[next].id.clone(),
                 };
-                let list_path = state.path.clone();
-                if let Some(target) = target.filter(|hit| hit.inherited_scroll)
-                    && let Some(scroll) = self.hits.iter().rev().find(|hit| {
-                        hit.kind == Interactive::Scroll
-                            && target.rect.intersection(hit.rect) == target.rect
-                            && list_path.starts_with(&self.components[&hit.id].path)
-                    })
-                {
-                    let scroll_state = self.components.get_mut(&scroll.id).expect("mounted scroll");
-                    let row = i64::from(target.rect.y) + as_offset(next)
-                        - as_offset(target.content_start);
-                    let delta = if row < i64::from(scroll.rect.y) {
-                        row - i64::from(scroll.rect.y)
-                    } else {
-                        (row - i64::from(scroll.rect.bottom()) + 1).max(0)
-                    };
-                    let delta = isize::try_from(delta).unwrap_or(if delta < 0 {
-                        isize::MIN
-                    } else {
-                        isize::MAX
-                    });
-                    scroll_state.offset = scroll_state
-                        .offset
-                        .saturating_add_signed(delta)
-                        .min(scroll.scroll_limit());
-                }
+                self.follow_focus();
                 Dispatch::Event(event)
             }
             Kind::Scroll { .. } => {
@@ -850,6 +806,7 @@ impl Panel {
             let id = &order[index];
             if self.components[id].visible {
                 self.focus = Some(id.clone());
+                self.follow_focus();
                 return true;
             }
         }
@@ -886,7 +843,7 @@ impl Panel {
             _ => {}
         }
         self.focus = Some(target.id.clone());
-        match &mut self.root.find_mut(&state.path).kind {
+        let result = match &mut self.root.find_mut(&state.path).kind {
             Kind::List {
                 selected, items, ..
             } => {
@@ -917,7 +874,9 @@ impl Panel {
                 Dispatch::Handled
             }
             _ => Dispatch::Handled,
-        }
+        };
+        self.follow_focus();
+        result
     }
 }
 
@@ -931,6 +890,7 @@ struct Painter<'a, 'frame> {
 
 impl Painter<'_, '_> {
     fn paint(&mut self, widget: &Widget, bounds: Bounds, clip: Rect, inherited: Style) {
+        let bounds = widget.limit_bounds(bounds);
         let rect = bounds.clip(clip);
         if rect.is_empty() {
             return;
@@ -951,8 +911,14 @@ impl Painter<'_, '_> {
             Kind::Container {
                 direction,
                 children,
+                spacing,
             } => {
-                self.container(*direction, children, bounds, rect, style);
+                for (child, region) in children
+                    .iter()
+                    .zip(spacing.layout(*direction, children, bounds))
+                {
+                    self.paint(child, region, rect, style);
+                }
             }
             Kind::Input {
                 id,
@@ -1002,7 +968,6 @@ impl Painter<'_, '_> {
                     content_start: start,
                     viewport: 1,
                     content_length: 1,
-                    inherited_scroll: false,
                 });
                 self.line(rect, rect.y, &line, style);
             }
@@ -1017,11 +982,7 @@ impl Painter<'_, '_> {
                 let own_viewport = bounds.height.min(items.len()).max(viewport);
                 let limit = items.len().saturating_sub(own_viewport);
                 if state.follow_selection {
-                    if *selected < state.offset {
-                        state.offset = *selected;
-                    } else if *selected >= state.offset.saturating_add(own_viewport) {
-                        state.offset = selected.saturating_add(1).saturating_sub(own_viewport);
-                    }
+                    state.offset = reveal_row(state.offset, *selected, own_viewport);
                 }
                 state.offset = state.offset.min(limit);
                 let start = state.offset.saturating_add(bounds.rows_hidden_above(rect));
@@ -1032,7 +993,6 @@ impl Painter<'_, '_> {
                     content_start: start,
                     viewport,
                     content_length: limit.saturating_add(viewport),
-                    inherited_scroll: bounds.intrinsic && limit == 0,
                 });
                 let selection = ListSelection::new(*selected, items.len());
                 for (index, (row, item)) in (rect.y..rect.bottom())
@@ -1049,12 +1009,30 @@ impl Painter<'_, '_> {
                 }
             }
             Kind::Scroll { id, content } => {
+                let viewport = usize::from(rect.height);
+                let content_height = content.natural_height().max(viewport);
+                let mut content_bounds = Bounds {
+                    y: 0,
+                    height: content_height,
+                    intrinsic: true,
+                    ..Bounds::from_rect(rect)
+                };
+                let scroll = &self.components[id];
+                let mut offset = scroll.offset.min(content_height - viewport);
+                if scroll.follow_selection
+                    && let Some(focus) = self.focus
+                    && let Some((0, path)) = self.components[focus]
+                        .path
+                        .strip_prefix(scroll.path.as_slice())
+                        .and_then(|path| path.split_first())
+                    && let Some(row) =
+                        content.focus_row(path, content_bounds, &self.components[focus])
+                {
+                    offset = reveal_row(offset, row, viewport);
+                }
                 let state = self.components.get_mut(id).expect("mounted scroll");
                 state.visible = true;
-                let viewport = usize::from(rect.height);
-                let content_height = content.natural_height().max(usize::from(rect.height));
-                state.offset = state.offset.min(content_height.saturating_sub(viewport));
-                let offset = state.offset;
+                state.offset = offset;
                 self.hits.push(Hit {
                     id: id.clone(),
                     kind: Interactive::Scroll,
@@ -1062,14 +1040,8 @@ impl Painter<'_, '_> {
                     content_start: offset,
                     viewport,
                     content_length: content_height,
-                    inherited_scroll: false,
                 });
-                let content_bounds = Bounds {
-                    y: i64::from(rect.y) - as_offset(offset),
-                    height: content_height,
-                    intrinsic: true,
-                    ..Bounds::from_rect(rect)
-                };
+                content_bounds.y = i64::from(rect.y) - as_offset(offset);
                 self.paint(content, content_bounds, rect, style);
             }
             Kind::Popup {
@@ -1109,57 +1081,6 @@ impl Painter<'_, '_> {
         let area = Rect::new(rect.x, row, rect.width, 1);
         self.frame.buffer_mut().set_style(area, style);
         self.frame.render_widget(line, area);
-    }
-
-    fn container(
-        &mut self,
-        direction: Direction,
-        children: &[Widget],
-        bounds: Bounds,
-        clip: Rect,
-        style: Style,
-    ) {
-        let capacity = match direction {
-            Direction::Horizontal => usize::from(bounds.width),
-            Direction::Vertical => bounds.height,
-        };
-        let mut free = capacity;
-        let mut weight = 0u64;
-        for child in children {
-            match child.axis_size(direction, bounds.intrinsic) {
-                Allocation::Cells(length) => free = free.saturating_sub(length),
-                Allocation::Share(share) => weight += u64::from(share),
-            }
-        }
-        let mut used = 0;
-        for child in children {
-            let length = match child.axis_size(direction, bounds.intrinsic) {
-                Allocation::Cells(length) => length,
-                Allocation::Share(share) => {
-                    // Divide the remaining cells, carrying rounding into the later slots.
-                    let share = u64::from(share);
-                    let length = (free as u64 * share / weight) as usize;
-                    free -= length;
-                    weight -= share;
-                    length
-                }
-            }
-            .min(capacity - used);
-            let child_bounds = match direction {
-                Direction::Horizontal => Bounds {
-                    x: bounds.x.saturating_add(used as u16),
-                    width: length as u16,
-                    ..bounds
-                },
-                Direction::Vertical => Bounds {
-                    y: bounds.y.saturating_add(as_offset(used)),
-                    height: length,
-                    ..bounds
-                },
-            };
-            self.paint(child, child_bounds, clip, style);
-            used += length;
-        }
     }
 }
 
