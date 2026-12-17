@@ -104,15 +104,19 @@ until the next draw.
   weights 2 and 1 divide nine free columns into six and three. A vertical scroll
   region measures its content at natural height.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
-  cycle focus. The focused control interprets editing and navigation, and the
-  panel emits semantic change, selection, submit, and cancel events.
+  cycle through visible controls. The focused control handles editing and
+  navigation. The panel emits change, selection, submit, and cancel events.
   `Panel::draw` records the clipped geometry that subsequent mouse events and
   scroll bounds use. Schedule a redraw for terminal events even when there is no
   semantic event, since moving focus, the cursor, or the viewport changes the
   frame. When sharing input with an application handler, use `Panel::route`
   in place of `dispatch`. Forward only `Dispatch::Ignored` events. `Handled`
   covers local actions like moving a cursor. `Event` carries the same semantic
-  `PanelEvent` as `dispatch`.
+  `PanelEvent` as `dispatch`. Single-line inputs and ordinary lists leave
+  modified shortcuts such as Ctrl+Tab and Shift+Enter to the application
+  when the terminal distinguishes them.
+  A fully clipped control keeps its draft and cursor but receives no keyboard
+  or paste input. Focus resumes when the control reappears unless you moved it.
 - For streamed plain text, use a `Transcript`. `push_entry` appends a complete
   message and `push_chunk` extends its last line, so a token stream grows without
   rebuilding earlier text. It paints plain, un-styled text: `push_line` keeps the

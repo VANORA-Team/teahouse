@@ -76,6 +76,10 @@ fn resize_and_mouse_share_list_geometry_and_offset() {
         .draw(|frame| panel.draw(frame, frame.area()))
         .unwrap();
     assert_eq!(screen.backend().buffer()[(10, 4)].symbol(), "3");
+    // Resizing while browsing must not pull the viewport back to item zero.
+    let browsing = paint(&mut panel, 12, 4);
+    assert_eq!(browsing.backend().buffer()[(5, 1)].symbol(), "3");
+    paint(&mut panel, 30, 12);
     let click = mouse(
         MouseEventKind::Down(MouseButton::Left),
         coordinates.0,
@@ -90,6 +94,8 @@ fn resize_and_mouse_share_list_geometry_and_offset() {
         panel.dispatch(&key(KeyCode::End)),
         Some(PanelEvent::Selected { index: 19, .. })
     ));
+    // End has already been painted when the terminal shrinks.
+    paint(&mut panel, 30, 12);
     let smaller = paint(&mut panel, 12, 4);
     assert_eq!(smaller.backend().buffer()[(5, 1)].symbol(), "1");
     assert_eq!(smaller.backend().buffer()[(6, 1)].symbol(), "8");
@@ -97,6 +103,59 @@ fn resize_and_mouse_share_list_geometry_and_offset() {
         panel.dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 2)),
         Some(PanelEvent::Selected { index: 19, .. })
     ));
+}
+
+// A resize can clip a mounted editor without changing its address or draft.
+#[test]
+fn clipped_focus_pauses_editing_until_visible_again() {
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::input("first", ""),
+        Widget::input("second", "two"),
+    ]));
+    paint(&mut panel, 12, 2);
+    panel.dispatch(&key(KeyCode::Tab));
+    panel.dispatch(&key(KeyCode::Left));
+    paint(&mut panel, 12, 1);
+    assert_eq!(panel.route(&Event::Paste("x".into())), Dispatch::Ignored);
+    assert_eq!(panel.route(&key(KeyCode::Enter)), Dispatch::Ignored);
+    assert!(panel.focused_input().is_none());
+    paint(&mut panel, 12, 2);
+    assert!(matches!(panel.dispatch(&key(KeyCode::Char('!'))),
+        Some(PanelEvent::Changed {id, value}) if id == "second" && value == "tw!o"));
+    paint(&mut panel, 12, 1);
+    panel.dispatch(&key(KeyCode::Tab));
+    assert_eq!(panel.focused(), Some("first"));
+    paint(&mut panel, 0, 0);
+    assert_eq!(panel.route(&key(KeyCode::Tab)), Dispatch::Ignored);
+    assert_eq!(panel.route(&key(KeyCode::Char('x'))), Dispatch::Ignored);
+}
+
+// Hosts sharing a panel with application shortcuts need an unambiguous handoff.
+#[test]
+fn modified_shortcuts_bubble_without_moving_focus_or_submitting() {
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::input("draft", ""),
+        Widget::list("results", list(3), 0),
+    ]));
+    let modified = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+    for (code, modifiers) in [
+        (KeyCode::Tab, KeyModifiers::CONTROL),
+        (KeyCode::Enter, KeyModifiers::SHIFT),
+        (KeyCode::Left, KeyModifiers::ALT),
+        (KeyCode::Esc, KeyModifiers::CONTROL),
+    ] {
+        assert_eq!(panel.route(&modified(code, modifiers)), Dispatch::Ignored);
+    }
+    assert!(
+        matches!(panel.dispatch(&modified(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+        Some(PanelEvent::Changed {value, ..}) if value == "A")
+    );
+    panel.dispatch(&modified(KeyCode::Tab, KeyModifiers::SHIFT));
+    assert_eq!(panel.focused(), Some("results"));
+    assert_eq!(
+        panel.route(&modified(KeyCode::Enter, KeyModifiers::CONTROL)),
+        Dispatch::Ignored
+    );
 }
 
 #[test]

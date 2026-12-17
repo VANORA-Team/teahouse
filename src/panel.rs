@@ -396,7 +396,8 @@ struct ComponentState {
     mount: u64,
     offset: usize,
     cursor: Option<usize>,
-    reveal: bool,
+    follow_selection: bool,
+    visible: bool,
     path: Vec<usize>,
 }
 
@@ -407,7 +408,9 @@ impl ComponentState {
             mount: NEXT_MOUNT.fetch_add(1, Ordering::Relaxed),
             offset: 0,
             cursor: None,
-            reveal: true,
+            follow_selection: true,
+            // Hosts may drive a selection model without ever painting this panel.
+            visible: true,
             path: Vec::new(),
         }
     }
@@ -549,7 +552,7 @@ impl Panel {
                 }
                 state.path.clone_from(path);
                 if replaced && kind == Interactive::List {
-                    state.reveal = true;
+                    state.follow_selection = true;
                 }
             }
             for (index, child) in widget.children_mut().iter_mut().enumerate() {
@@ -585,7 +588,9 @@ impl Panel {
     }
 
     pub fn focused(&self) -> Option<&str> {
-        self.focus.as_deref()
+        self.focus
+            .as_deref()
+            .filter(|id| self.components[*id].visible)
     }
 
     /// Reads the mounted input at focus so hosts can route a clipboard action.
@@ -624,7 +629,7 @@ impl Panel {
             return false;
         }
         *selected = index;
-        state.reveal = true;
+        state.follow_selection = true;
         true
     }
 
@@ -675,6 +680,9 @@ impl Panel {
         }
         let area = area.intersection(frame.area());
         self.hits.clear();
+        for state in self.components.values_mut() {
+            state.visible = false;
+        }
         let mut painter = Painter {
             frame,
             surface: &mut surface,
@@ -703,16 +711,24 @@ impl Panel {
             _ => return Dispatch::Ignored,
         };
         if let Some(key) = key {
+            // Reserve modified commands for the host. Shift is part of ordinary
+            // text entry and reverse tabbing on both legacy and enhanced terminals.
+            if !key.modifiers.is_empty()
+                && !(key.modifiers == KeyModifiers::SHIFT
+                    && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab))
+            {
+                return Dispatch::Ignored;
+            }
             match key.code {
                 KeyCode::Esc => return Dispatch::Event(PanelEvent::Cancel),
                 KeyCode::Tab | KeyCode::BackTab => {
-                    if self.focus_order.is_empty() {
-                        return Dispatch::Ignored;
-                    }
-                    self.step_focus(
-                        key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
-                    );
-                    return Dispatch::Handled;
+                    let backward =
+                        key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                    return if self.step_focus(backward) {
+                        Dispatch::Handled
+                    } else {
+                        Dispatch::Ignored
+                    };
                 }
                 _ => {}
             }
@@ -722,6 +738,9 @@ impl Panel {
         };
         let target = self.hits.iter().find(|hit| &hit.id == id);
         let state = self.components.get_mut(id).expect("mounted focus");
+        if !state.visible {
+            return Dispatch::Ignored;
+        }
         let widget = self.root.find_mut(&state.path);
         match &mut widget.kind {
             Kind::Input { value, .. } => {
@@ -760,7 +779,7 @@ impl Panel {
                 else {
                     return Dispatch::Ignored;
                 };
-                state.reveal = true;
+                state.follow_selection = true;
                 if next == *selected {
                     return Dispatch::Handled;
                 }
@@ -814,25 +833,27 @@ impl Panel {
         }
     }
 
-    fn step_focus(&mut self, backward: bool) {
-        let visible = self
-            .focus_order
-            .iter()
-            .filter(|id| self.hits.is_empty() || self.hits.iter().any(|hit| &hit.id == *id))
-            .collect::<Vec<_>>();
-        if visible.is_empty() {
-            return;
+    fn step_focus(&mut self, backward: bool) -> bool {
+        let order = &self.focus_order;
+        let current = order.iter().position(|id| self.focus.as_ref() == Some(id));
+        let mut index = current.unwrap_or(if backward {
+            0
+        } else {
+            order.len().saturating_sub(1)
+        });
+        for _ in order {
+            index = if backward {
+                index.checked_sub(1).unwrap_or(order.len() - 1)
+            } else {
+                (index + 1) % order.len()
+            };
+            let id = &order[index];
+            if self.components[id].visible {
+                self.focus = Some(id.clone());
+                return true;
+            }
         }
-        let current = visible
-            .iter()
-            .position(|id| Some(*id) == self.focus.as_ref());
-        let next = match (current, backward) {
-            (Some(0) | None, true) => visible.len() - 1,
-            (Some(index), true) => index - 1,
-            (Some(index), false) => (index + 1) % visible.len(),
-            (None, false) => 0,
-        };
-        self.focus = Some(visible[next].clone());
+        false
     }
 
     fn mouse(&mut self, mouse: MouseEvent) -> Dispatch {
@@ -854,12 +875,12 @@ impl Panel {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 state.offset = state.offset.saturating_sub(3);
-                state.reveal = false;
+                state.follow_selection = false;
                 return Dispatch::Handled;
             }
             MouseEventKind::ScrollDown => {
                 state.offset = state.offset.saturating_add(3).min(target.scroll_limit());
-                state.reveal = false;
+                state.follow_selection = false;
                 return Dispatch::Handled;
             }
             _ => {}
@@ -874,6 +895,7 @@ impl Panel {
                     return Dispatch::Handled;
                 };
                 *selected = index;
+                state.follow_selection = true;
                 Dispatch::Event(PanelEvent::Selected {
                     id: target.id.clone(),
                     index,
@@ -938,6 +960,7 @@ impl Painter<'_, '_> {
                 placeholder,
             } => {
                 let state = self.components.get_mut(id).expect("mounted input");
+                state.visible = true;
                 let cursor = input_cursor(value, state.cursor);
                 let focused = self.focus == Some(id);
                 let start = if focused {
@@ -989,16 +1012,16 @@ impl Painter<'_, '_> {
                 selected,
             } => {
                 let state = self.components.get_mut(id).expect("mounted list");
+                state.visible = true;
                 let viewport = usize::from(rect.height);
                 let own_viewport = bounds.height.min(items.len()).max(viewport);
                 let limit = items.len().saturating_sub(own_viewport);
-                if state.reveal {
+                if state.follow_selection {
                     if *selected < state.offset {
                         state.offset = *selected;
                     } else if *selected >= state.offset.saturating_add(own_viewport) {
                         state.offset = selected.saturating_add(1).saturating_sub(own_viewport);
                     }
-                    state.reveal = false;
                 }
                 state.offset = state.offset.min(limit);
                 let start = state.offset.saturating_add(bounds.rows_hidden_above(rect));
@@ -1027,6 +1050,7 @@ impl Painter<'_, '_> {
             }
             Kind::Scroll { id, content } => {
                 let state = self.components.get_mut(id).expect("mounted scroll");
+                state.visible = true;
                 let viewport = usize::from(rect.height);
                 let content_height = content.natural_height().max(usize::from(rect.height));
                 state.offset = state.offset.min(content_height.saturating_sub(viewport));
@@ -1237,12 +1261,7 @@ fn edit_input(value: &mut String, location: &mut Option<usize>, event: &Event) -
                 value.replace_range(cursor..next_grapheme(value, cursor), "");
                 true
             }
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) =>
-            {
+            KeyCode::Char(ch) if !ch.is_control() => {
                 value.insert(cursor, ch);
                 cursor += ch.len_utf8();
                 true
