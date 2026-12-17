@@ -106,6 +106,12 @@ let status = Widget::reactive(move || {
   Supply a line per display row. The list retains the top index and line as
   its scroll anchor. Call `set_len` for tail changes, `invalidate_item` after
   editing an item, and `invalidate` after reordering the source.
+- `OverlayStack::new(base)` keeps each panel's focus separate. `Modal` blocks
+  input to lower layers. `Popover` accepts keyboard input and allows clicks
+  outside its bounds to pass through. `Tooltip` and `Toast` are passive.
+  Route events through the stack, wait on `stack.changed()` when idle, and
+  draw the stack after input or layer changes. Esc removes the top interactive
+  layer. Remove notifications by their `OverlayId` on the host's schedule.
 - `TerminalCapabilities::detect()` reads environment hints. After entering a
   session, use `session.capabilities()` for the keyboard negotiation result
   and cell size where available. Optional graphics and hyperlink protocols

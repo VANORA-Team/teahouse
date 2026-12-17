@@ -698,7 +698,12 @@ impl Panel {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.draw_with(frame, area, |_, _, _| {});
+        self.draw_active(frame, area, true);
+    }
+
+    /// Inactive panels retain their current focus but do not paint a caret.
+    pub fn draw_active(&mut self, frame: &mut Frame<'_>, area: Rect, active: bool) {
+        self.draw_active_with(frame, area, active, |_, _, _| {});
     }
 
     /// Draw the tree, lending each visible surface's clipped rectangle to the
@@ -707,6 +712,16 @@ impl Panel {
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
+        surface: impl FnMut(&str, Rect, &mut Frame<'_>),
+    ) {
+        self.draw_active_with(frame, area, true, surface);
+    }
+
+    pub fn draw_active_with(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        active: bool,
         mut surface: impl FnMut(&str, Rect, &mut Frame<'_>),
     ) {
         if self.invalidation.begin_frame() {
@@ -720,7 +735,7 @@ impl Panel {
         let mut painter = Painter {
             frame,
             surface: &mut surface,
-            focus: self.focus.as_deref(),
+            focus: self.focus.as_deref().filter(|_| active),
             theme: &self.theme,
             components: &mut self.components,
             hits: &mut self.hits,
