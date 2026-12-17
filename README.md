@@ -44,6 +44,17 @@ transcripts and shows the selected one; a stream arriving in another session is
 marked unread. Both examples keep the input's draft and focus while text arrives,
 and use Page Up and Page Down to scroll the transcript.
 
+## Try the notebook
+
+```sh
+cargo run --locked --example notebook
+```
+
+Use End to jump to the last of a million generated entries. Tab switches
+between the list and a multiline scratch editor. Enter inserts a line break,
+Shift+arrows select text, and Ctrl+Z and Ctrl+Y undo and redo edits. F1 opens
+help. Esc dismisses help or exits. The draft stays in memory only.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
