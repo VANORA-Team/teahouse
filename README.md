@@ -90,6 +90,13 @@ let status = Widget::reactive(move || {
 });
 ```
 
+## Compose interactive views
+
+- `TerminalCapabilities::detect()` reads environment hints. After entering a
+  session, use `session.capabilities()` for the keyboard negotiation result
+  and cell size where available. Optional graphics and hyperlink protocols
+  are estimates, particularly behind multiplexers.
+
 ## Run a UI
 
 - Enter a `TerminalSession` with `TerminalOptions`. `ScreenMode::Fullscreen` uses

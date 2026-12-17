@@ -35,7 +35,10 @@ use ratatui::{
     layout::Rect,
 };
 
-use crate::main_screen::{MainScreenRenderer, buffer_to_lines};
+use crate::{
+    capabilities::TerminalCapabilities,
+    main_screen::{MainScreenRenderer, buffer_to_lines},
+};
 
 mod key_paste;
 
@@ -69,6 +72,8 @@ impl TerminalEffects for () {
 pub struct TerminalSession<E: TerminalEffects = ()> {
     terminal_io: TerminalIo<E>,
     keyboard_support: Option<KeyboardSupport>,
+    // Render callbacks can read the profile while the terminal I/O lock is held.
+    capabilities: Mutex<TerminalCapabilities>,
 }
 
 /// Result of a terminal's startup keyboard query, including a timed-out query.
@@ -271,7 +276,10 @@ impl<E: TerminalEffects> TerminalSession<E> {
         install_panic_hook();
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         register_active_session(options.mode);
+        let mut capabilities = TerminalCapabilities::detect();
+        capabilities.mouse &= options.mode == ScreenMode::Fullscreen;
         let session = Self {
+            capabilities: Mutex::new(capabilities),
             terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
                 tui_mode: options.mode,
                 main_screen: MainScreenRenderer::default(),
@@ -312,7 +320,9 @@ impl<E: TerminalEffects> TerminalSession<E> {
 
     fn enter_modes(&self, show_hardware_cursor: bool) -> Result<()> {
         #[cfg(not(unix))]
-        let _ = self.keyboard_support;
+        let keyboard = self.keyboard_support.unwrap_or(KeyboardSupport::Unknown);
+        #[cfg(unix)]
+        let keyboard;
         let mut stdout = io::stdout();
         #[cfg(unix)]
         let mut keyboard_enhancement_pushed = false;
@@ -386,11 +396,14 @@ impl<E: TerminalEffects> TerminalSession<E> {
             // Query after pushing so a supported terminal reports the active
             // flags. Fall back to xterm modifyOtherKeys only when the query
             // confirms Kitty is unsupported; a timeout leaves input mode alone.
-            let use_legacy = self.keyboard_support.map_or_else(
-                || matches!(terminal::supports_keyboard_enhancement(), Ok(false)),
-                |support| support == KeyboardSupport::Legacy,
-            );
-            if use_legacy {
+            keyboard = self.keyboard_support.unwrap_or_else(|| {
+                match terminal::supports_keyboard_enhancement() {
+                    Ok(true) => KeyboardSupport::Kitty,
+                    Ok(false) => KeyboardSupport::Legacy,
+                    Err(_) => KeyboardSupport::Unknown,
+                }
+            });
+            if keyboard == KeyboardSupport::Legacy {
                 // Xterm normally sends CSI 27;modifier;key~, which Crossterm 0.29 drops.
                 // Request CSI-u before enabling modified keys, including Ctrl+J and Ctrl+B.
                 if let Err(error) = execute!(stdout, Print("\x1b[>4;1f\x1b[>4;2m")) {
@@ -424,7 +437,23 @@ impl<E: TerminalEffects> TerminalSession<E> {
         state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
         state.modify_other_keys_active = modify_other_keys_active;
         state.generation = state.generation.wrapping_add(1);
+        self.capabilities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyboard = keyboard;
         Ok(())
+    }
+
+    /// Returns the last successful entry's profile and the current cell dimensions.
+    /// Reading the window size does not send a terminal query or consume input.
+    pub fn capabilities(&self) -> TerminalCapabilities {
+        let mut profile = *self.capabilities.lock().unwrap_or_else(|e| e.into_inner());
+        profile.cell_pixels = terminal::window_size().ok().and_then(|window| {
+            let width = window.width.checked_div(window.columns)?;
+            let height = window.height.checked_div(window.rows)?;
+            (width > 0 && height > 0).then_some((width, height))
+        });
+        profile
     }
 
     pub fn terminal_io(&self) -> TerminalIo<E> {
