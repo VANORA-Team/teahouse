@@ -20,7 +20,7 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::grapheme_width;
+use crate::{Role, Theme, text::grapheme_width};
 
 mod layout;
 mod signal;
@@ -97,7 +97,8 @@ pub struct Widget {
     width: Limits,
     height: Limits,
     style: Style,
-    highlight: Style,
+    highlight: Option<Style>,
+    role: Role,
     measured: std::sync::OnceLock<usize>,
 }
 
@@ -163,8 +164,9 @@ impl Widget {
             width: Limits::default(),
             height: Limits::default(),
             style: Style::default(),
+            highlight: None,
+            role: Role::Inherit,
             measured: Default::default(),
-            highlight: Style::default().add_modifier(Modifier::REVERSED),
         }
     }
 
@@ -243,13 +245,19 @@ impl Widget {
         self
     }
 
+    /// Inherit semantic styles from the active panel theme.
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = role;
+        self
+    }
+
     pub fn style(mut self, style: Style) -> Self {
         self.style = style;
         self
     }
 
     pub fn highlight_style(mut self, style: Style) -> Self {
-        self.highlight = style;
+        self.highlight = Some(style);
         self
     }
 
@@ -453,6 +461,7 @@ pub struct Panel {
     focus_order: Vec<String>,
     focus: Option<String>,
     hits: Vec<Hit>,
+    theme: Theme,
 }
 
 impl Panel {
@@ -465,9 +474,18 @@ impl Panel {
             focus_order: Vec::new(),
             focus: None,
             hits: Vec::new(),
+            theme: Theme::default(),
         };
         panel.mount(true);
         panel
+    }
+
+    /// Repaint with the new palette without replacing any mounted controls.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.invalidation.invalidate();
+        }
     }
 
     pub fn replace(&mut self, root: Widget) {
@@ -477,8 +495,8 @@ impl Panel {
         self.mount(true);
     }
 
-    /// Wait for a bound signal to invalidate this panel. Draw once before waiting
-    /// again. Multiple writes may coalesce into a single frame.
+    /// Wait for a binding, theme or mounted control to request a frame.
+    /// Draw once before waiting again. Multiple writes may coalesce.
     pub async fn changed(&self) {
         self.invalidation.changed().await;
     }
@@ -678,10 +696,16 @@ impl Panel {
             frame,
             surface: &mut surface,
             focus: self.focus.as_deref(),
+            theme: &self.theme,
             components: &mut self.components,
             hits: &mut self.hits,
         };
-        painter.paint(&self.root, Bounds::from_rect(area), area, Style::default());
+        painter.paint(
+            &self.root,
+            Bounds::from_rect(area),
+            area,
+            self.theme.style(Role::Text),
+        );
     }
 
     /// Consumes input for this panel. Focus and scroll can change without a semantic event.
@@ -894,6 +918,7 @@ struct Painter<'a, 'frame> {
     frame: &'a mut Frame<'frame>,
     surface: &'a mut dyn FnMut(&str, Rect, &mut Frame<'_>),
     focus: Option<&'a str>,
+    theme: &'a Theme,
     components: &'a mut HashMap<String, ComponentState>,
     hits: &'a mut Vec<Hit>,
 }
@@ -905,7 +930,17 @@ impl Painter<'_, '_> {
         if rect.is_empty() {
             return;
         }
-        let style = inherited.patch(widget.style);
+        let mut style = inherited.patch(self.theme.style(widget.role));
+        if widget
+            .interactive()
+            .is_some_and(|(id, _)| self.focus == Some(id))
+        {
+            style = style.patch(self.theme.style(Role::Focus));
+        }
+        let style = style.patch(widget.style);
+        let highlight = widget
+            .highlight
+            .unwrap_or_else(|| self.theme.style(Role::Selection));
         if !matches!(widget.kind, Kind::Popup { .. }) {
             self.frame.buffer_mut().set_style(rect, style);
         }
@@ -946,12 +981,12 @@ impl Painter<'_, '_> {
                 };
                 // A foreground-only highlight renders a space cursor invisibly at end-of-line or
                 // in an empty input; force reverse video unless an explicit background is present.
-                let cursor_style = if matches!(widget.highlight.bg, None | Some(Color::Reset))
-                    && !widget.highlight.add_modifier.contains(Modifier::REVERSED)
+                let cursor_style = if matches!(highlight.bg, None | Some(Color::Reset))
+                    && !highlight.add_modifier.contains(Modifier::REVERSED)
                 {
-                    widget.highlight.add_modifier(Modifier::REVERSED)
+                    highlight.add_modifier(Modifier::REVERSED)
                 } else {
-                    widget.highlight
+                    highlight
                 };
                 let line = if focused && value.is_empty() {
                     Line::from(vec![
@@ -1011,7 +1046,7 @@ impl Painter<'_, '_> {
                 {
                     let selected = selection.is_selected(start + index);
                     let row_style = if selected {
-                        style.patch(widget.highlight)
+                        style.patch(highlight)
                     } else {
                         style
                     };
@@ -1074,11 +1109,14 @@ impl Painter<'_, '_> {
                     fg: inherited.fg,
                     ..style
                 };
+                let border = inherited
+                    .patch(self.theme.style(Role::Border))
+                    .patch(widget.style);
                 let block = Block::bordered()
                     .title(title.clone())
                     .style(body_style)
-                    .border_style(style)
-                    .title_style(style);
+                    .border_style(border)
+                    .title_style(border);
                 let inside = block.inner(popup);
                 self.frame.render_widget(Clear, popup);
                 self.frame.render_widget(block, popup);

@@ -7,6 +7,7 @@ pub mod paint;
 pub mod panel;
 pub mod terminal_io;
 pub mod text;
+pub mod theme;
 pub mod transcript;
 
 pub use capabilities::{ColorDepth, TerminalCapabilities};
@@ -21,4 +22,5 @@ pub use terminal_io::{
     ScreenMode, TerminalEffects, TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession,
     TerminationSignal,
 };
+pub use theme::{Role, Theme};
 pub use transcript::{Transcript, TranscriptCursor};

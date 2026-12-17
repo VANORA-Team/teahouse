@@ -96,6 +96,10 @@ let status = Widget::reactive(move || {
   session, use `session.capabilities()` for the keyboard negotiation result
   and cell size where available. Optional graphics and hyperlink protocols
   are estimates, particularly behind multiplexers.
+- `panel.set_theme(Theme::terminal(session.capabilities().colors))` chooses a
+  palette respecting `NO_COLOR`. Use `Widget::role` for semantic styles and
+  `Theme::with` to customize roles. Children inherit styles. Explicit styles
+  override the theme and are left unchanged by `Theme::adapted`.
 
 ## Run a UI
 

@@ -394,3 +394,36 @@ fn a_capped_middle_pane_preserves_equal_outer_weights() {
         .unwrap();
     assert_eq!(widths, [14, 2, 14]);
 }
+
+// A theme swap must take effect on retained widgets and keep local overrides.
+#[test]
+fn semantic_palette_follows_depth_and_preserves_explicit_child_styles() {
+    use crate::ColorDepth;
+    let mut panel = Panel::new(
+        Widget::column(vec![
+            Widget::text("a"),
+            Widget::text("b").style(Style::new().fg(Color::Green)),
+            Widget::list("rows", list(1), 0),
+        ])
+        .role(Role::Accent),
+    );
+    let theme = Theme::default()
+        .with(Role::Accent, Style::new().fg(Color::Rgb(255, 0, 0)))
+        .with(Role::Selection, Style::new().bg(Color::Blue));
+    for (depth, expected) in [
+        (ColorDepth::Ansi256, Color::Indexed(196)),
+        (ColorDepth::Ansi16, Color::LightRed),
+        (ColorDepth::Monochrome, Color::Reset),
+    ] {
+        panel.set_theme(theme.clone().adapted(depth));
+        let t = paint(&mut panel, 10, 3);
+        let buf = t.backend().buffer();
+        assert_eq!(buf[(0, 0)].fg, expected);
+        assert_eq!(buf[(0, 1)].fg, Color::Green);
+        if depth == ColorDepth::Monochrome {
+            assert!(buf[(0, 2)].modifier.contains(Modifier::REVERSED));
+        } else {
+            assert_eq!(buf[(0, 2)].bg, Color::Blue);
+        }
+    }
+}
