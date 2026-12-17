@@ -26,7 +26,7 @@ mod layout;
 mod signal;
 use layout::{Limits, Spacing};
 use signal::Invalidation;
-pub use signal::Signal;
+pub use signal::{Memo, Signal};
 
 /// Bounds and keyboard navigation shared by lists and application-owned list renderers.
 #[derive(Clone, Copy, Debug)]
@@ -471,7 +471,7 @@ impl Panel {
     pub fn replace(&mut self, root: Widget) {
         self.root = root;
         self.hits.clear();
-        self.invalidation.take_dirty();
+        self.invalidation.begin_frame();
         self.mount(true);
     }
 
@@ -656,7 +656,7 @@ impl Panel {
         area: Rect,
         mut surface: impl FnMut(&str, Rect, &mut Frame<'_>),
     ) {
-        if self.invalidation.take_dirty() {
+        if self.invalidation.begin_frame() {
             self.mount(false);
         }
         let area = area.intersection(frame.area());

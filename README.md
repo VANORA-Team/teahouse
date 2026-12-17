@@ -64,11 +64,29 @@ status.set("Ready");
 Wait on `panel.changed()` alongside terminal events when no frame is pending.
 It stays ready until a draw. `Panel::draw` and `Panel::draw_with` refresh changed
 bindings before layout. Writes between frames coalesce, so use a queue for
-messages that must all be delivered. Each builder subscribes to its own signal.
-Reading another signal with `get()` takes a snapshot. Keep builders free of
+messages that must all be delivered. `bind` subscribes to its source only.
+Reading another signal inside its callback takes a snapshot. Keep builders free of
 side effects and put editable controls outside a binding unless its value
 includes their latest edits. The panel keeps its last painted mouse targets
 until the next draw.
+
+Use `Widget::reactive` to follow all signals and memos read during a build.
+`Memo::new` and `Signal::map` cache a derived value until a dependency changes.
+Only reads on the chosen branch are tracked. A new build replaces the old
+subscriptions.
+
+```rust
+use teahouse::{Signal, Widget};
+
+let lines = Signal::new(0usize);
+let label = lines.map(|n| format!("{n} lines"));
+let loading = Signal::new(true);
+let busy = loading.clone();
+let status = Widget::reactive(move || {
+    if *busy.get() { Widget::text("Loading…") }
+    else { Widget::text(label.get().to_string()) }
+});
+```
 
 ## Run a UI
 

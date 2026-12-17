@@ -11,7 +11,7 @@ pub mod transcript;
 pub use crossterm;
 pub use frame::FrameClock;
 pub use panel::{
-    ComponentAddress, ComponentResult, Dispatch, ListItem, ListSelection, Panel, PanelEvent,
+    ComponentAddress, ComponentResult, Dispatch, ListItem, ListSelection, Memo, Panel, PanelEvent,
     Signal, Widget,
 };
 pub use ratatui;
