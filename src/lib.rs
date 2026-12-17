@@ -10,6 +10,7 @@ pub mod terminal_io;
 pub mod text;
 pub mod theme;
 pub mod transcript;
+pub mod virtual_list;
 
 pub use capabilities::{ColorDepth, TerminalCapabilities};
 pub use crossterm;
@@ -26,3 +27,4 @@ pub use terminal_io::{
 };
 pub use theme::{Role, Theme};
 pub use transcript::{Transcript, TranscriptCursor};
+pub use virtual_list::{VirtualItem, VirtualList};
