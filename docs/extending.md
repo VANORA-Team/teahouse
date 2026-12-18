@@ -126,6 +126,10 @@ terminal.draw(|frame| panel.draw(frame, frame.area()))?;
 assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "H");
 ```
 
-`examples/headless.rs` prints the frames it gets. Document costs are measured by
-the ignored benchmark in `tests/perf_bench.rs`; see the README for the command
-and the numbers one machine reported.
+`examples/headless.rs` prints the frames it gets. The document tests stream one
+block through every prefix of a source that holds Chinese text, a link, a table
+and an unfinished fence, painting between chunks and comparing the result with
+the same text arriving whole; that is the check a partial-parsing cache has to
+keep passing. Document costs are measured by the ignored benchmark in
+`tests/perf_bench.rs`; see the README for the command and the numbers one machine
+reported.

@@ -950,4 +950,49 @@ mod tests {
         assert_eq!(document.find_from("missing", 0, 40), None);
         assert_eq!(document.find_before("missing", 0, 40), None);
     }
+
+    // Streaming and replay have to agree: the same source arriving in pieces
+    // must end up painted and copied the same way as the whole text arriving
+    // at once, including the constructs a stream leaves unfinished for a while.
+    #[test]
+    fn a_streamed_block_ends_up_the_same_as_the_whole_one() {
+        let source = concat!(
+            "# 流式文档\n\n",
+            "A paragraph with a [link](https://example.com) and 中文 text.\n\n",
+            "| column | value |\n| --- | --- |\n| a | 1 |\n\n",
+            "```rust\nfn open() {\n"
+        );
+        let mut whole = Document::new();
+        whole.push_markdown(source);
+        let whole_rows: Vec<String> = whole.rows(24).iter().map(ToString::to_string).collect();
+
+        let mut streamed = Document::new();
+        streamed.push_markdown("");
+        for end in source
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(source.len()))
+            .skip(1)
+        {
+            streamed.replace(0, &source[..end]);
+            // A real stream paints between chunks, so the layout runs against
+            // every partial state and its cache has to notice each revision.
+            streamed.line_count(24);
+        }
+        let streamed_rows: Vec<String> =
+            streamed.rows(24).iter().map(ToString::to_string).collect();
+
+        assert_eq!(streamed_rows, whole_rows);
+        assert_eq!(
+            streamed.source_of(0..whole_rows.len(), 24),
+            whole.source_of(0..whole_rows.len(), 24)
+        );
+        assert_eq!(streamed.find("中文", 24), whole.find("中文", 24));
+        assert!(
+            whole
+                .rows(24)
+                .iter()
+                .any(|row| row.to_string().contains("中文"))
+        );
+    }
 }
