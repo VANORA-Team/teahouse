@@ -158,6 +158,10 @@ let status = Widget::reactive(move || {
   multiline pastes as one edit and reports changes through `PanelEvent`.
   Ctrl+Enter submits when the terminal distinguishes it from Enter. Hosts can
   also read `Editor::text()` directly. The selection is a UTF-8 byte range.
+  A view that paints its own rows keeps the draft in an `Editor` and drives it
+  with `insert`, `delete_backward`, `delete_forward`, `undo`, `redo`,
+  `select_all` and `set_caret`, then draws from `text`, `caret` and
+  `selection`.
 - `VirtualList::new(len, source)` requests `VirtualItem`s by index and width.
   Supply a line per display row. The list retains the top index and line as
   its scroll anchor. Call `set_len` for tail changes, `invalidate_item` after

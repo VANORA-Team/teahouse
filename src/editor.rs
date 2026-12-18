@@ -111,6 +111,71 @@ impl Editor {
         (!range.is_empty()).then_some(range)
     }
 
+    /// The caret's UTF-8 byte offset in [`Self::text`].
+    pub fn caret(&self) -> usize {
+        self.caret.position
+    }
+
+    // The operations below let a view that paints its own rows keep the buffer,
+    // the selection and the undo history this editor owns. Each returns whether
+    // the text changed, which is when the host reports a change.
+
+    /// Move the caret to `position`, clamped to a grapheme boundary. `extend`
+    /// keeps the anchor, so the move grows or shrinks the selection.
+    pub fn set_caret(&mut self, position: usize, extend: bool) {
+        let position = position.min(self.text.len());
+        let mut boundary = 0;
+        for (index, grapheme) in self.text.grapheme_indices(true) {
+            if index > position {
+                break;
+            }
+            boundary = if index + grapheme.len() <= position {
+                index + grapheme.len()
+            } else {
+                index
+            };
+        }
+        self.move_to(boundary, extend);
+    }
+
+    /// Insert `text` at the caret, replacing the selection.
+    pub fn insert(&mut self, text: &str) -> bool {
+        let range = self.caret.range();
+        self.replace(range, &normalize(text.to_owned()))
+    }
+
+    /// Delete the grapheme or the selection before the caret.
+    pub fn delete_backward(&mut self) -> bool {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.adjacent(false)..self.caret.position);
+        self.replace(range, "")
+    }
+
+    /// Delete the grapheme or the selection after the caret.
+    pub fn delete_forward(&mut self) -> bool {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.caret.position..self.adjacent(true));
+        self.replace(range, "")
+    }
+
+    /// Undo the last edit, reporting whether anything was undone.
+    pub fn undo(&mut self) -> bool {
+        self.history(false)
+    }
+
+    /// Redo the last undone edit, reporting whether anything was redone.
+    pub fn redo(&mut self) -> bool {
+        self.history(true)
+    }
+
+    /// Select the whole draft with the caret at its end.
+    pub fn select_all(&mut self) {
+        self.caret.anchor = 0;
+        self.move_to(self.text.len(), true);
+    }
+
     fn move_to(&mut self, position: usize, extend: bool) {
         if !extend {
             self.caret.anchor = position;
@@ -548,5 +613,42 @@ mod tests {
             editor.event(&key(KeyCode::Char('!'), KeyModifiers::NONE), &cx),
             changed("a界bcde\nx\nend!")
         );
+    }
+
+    // A view that paints its own rows keeps the buffer this editor owns.
+    #[test]
+    fn a_custom_view_drives_the_edits_and_undo_history() {
+        let mut editor = Editor::new("abc");
+        assert!(editor.insert("界def"));
+        assert_eq!(editor.text(), "abc界def");
+        assert_eq!(editor.caret(), 9);
+
+        // Undo restores the text and the caret the edit started from.
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "abc");
+        assert_eq!(editor.caret(), 3);
+
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "abc界def");
+
+        // The caret lands on a grapheme boundary, never inside a wide character.
+        editor.set_caret(4, false);
+        assert_eq!(editor.caret(), 3);
+        assert_eq!(editor.selection(), None);
+        // The end of the draft is a boundary, not the start of its last grapheme.
+        editor.set_caret(usize::MAX, false);
+        assert_eq!(editor.caret(), editor.text().len());
+        editor.set_caret(3, false);
+
+        assert!(editor.delete_forward());
+        assert_eq!(editor.text(), "abcdef");
+        assert!(editor.delete_backward());
+        assert_eq!(editor.text(), "abdef");
+
+        editor.select_all();
+        assert_eq!(editor.selection(), Some(0..5));
+        assert!(editor.insert("x"));
+        assert_eq!(editor.text(), "x");
+        assert_eq!(editor.selection(), None);
     }
 }
