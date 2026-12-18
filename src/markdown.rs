@@ -118,9 +118,10 @@ pub struct Rendered {
 
 /// One link label as it was painted.
 ///
-/// The columns count from the first column of `row` and follow the label even
-/// when the paragraph around it wrapped. A label split across rows reports one
-/// entry per row, so a hit anywhere on it finds the destination.
+/// The columns are zero-based terminal display cells from the first column of
+/// `row` and follow the label even when the paragraph around it wrapped. A
+/// label split across rows reports one entry per row, so a hit anywhere on it
+/// finds the destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub row: usize,
@@ -129,7 +130,8 @@ pub struct Link {
 }
 
 impl Rendered {
-    /// The destination of the link at `row`, `column`, when one is painted there.
+    /// The destination of the link at `row` and display `column`, when one is
+    /// painted there.
     pub fn link_at(&self, row: usize, column: usize) -> Option<&str> {
         self.links
             .iter()
@@ -179,6 +181,31 @@ fn definition(line: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && !url.is_empty()).then_some((id, url))
 }
 
+/// Collect definitions only from block-level lines, never from fenced code.
+/// Forward references still work because this scan precedes rendering.
+fn collect_definitions(source: &[(usize, &str)]) -> HashMap<String, String> {
+    let mut definitions = HashMap::new();
+    let mut index = 0;
+    while index < source.len() {
+        let line = source[index].1;
+        index += 1;
+        if let Some(fence) = opening_fence(line) {
+            while index < source.len() {
+                let code = source[index].1;
+                index += 1;
+                if is_closing_fence(code, fence) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some((id, url)) = definition(line) {
+            definitions.insert(id.to_lowercase(), url.to_owned());
+        }
+    }
+    definitions
+}
+
 /// Render `text` with `fences`, keeping each row's source range.
 ///
 /// A reference link resolves against the definitions in this same text, which
@@ -200,11 +227,7 @@ pub fn render_with(
         source.push((offset, line));
         offset += chunk.len();
     }
-    let definitions: HashMap<String, String> = source
-        .iter()
-        .filter_map(|(_, line)| definition(line))
-        .map(|(id, url)| (id.to_lowercase(), url.to_owned()))
-        .collect();
+    let definitions = collect_definitions(&source);
     let context = Context {
         style,
         definitions: &definitions,
@@ -308,19 +331,33 @@ pub fn render_with(
     rendered
 }
 
-/// One tag per character of a line: which link, if any, produced it.
-fn link_tags(links: &[InlineLink], characters: usize) -> Vec<Option<usize>> {
-    let mut tags = vec![None; characters];
+/// One tag per grapheme of a line: which link, if any, produced it.
+fn link_tags(links: &[InlineLink], graphemes: usize) -> Vec<Option<usize>> {
+    let mut tags = vec![None; graphemes];
     for (index, link) in links.iter().enumerate() {
         for tag in tags
             .iter_mut()
-            .take(link.columns.end.min(characters))
-            .skip(link.columns.start)
+            .take(link.graphemes.end.min(graphemes))
+            .skip(link.graphemes.start)
         {
             *tag = Some(index);
         }
     }
     tags
+}
+
+/// Build tags only when a line actually contains a link. Empty tags are
+/// accepted by the wrapping and clipping paths and avoid allocating metadata
+/// for the common no-link case.
+fn span_link_tags(spans: &[Span<'_>], links: &[InlineLink]) -> Vec<Option<usize>> {
+    if links.is_empty() {
+        return Vec::new();
+    }
+    let graphemes = spans
+        .iter()
+        .map(|span| span.content.graphemes(true).count())
+        .sum();
+    link_tags(links, graphemes)
 }
 
 /// What the block writers share: the styles to paint and the destinations a
@@ -370,9 +407,9 @@ fn link_at(text: &str, definitions: &HashMap<String, String>) -> Option<InlineLi
     })
 }
 
-/// A link the inline parser found, in characters of the line it produced.
+/// A link the inline parser found, in graphemes of the line it produced.
 struct InlineLink {
-    columns: Range<usize>,
+    graphemes: Range<usize>,
     url: String,
 }
 
@@ -462,28 +499,57 @@ fn table_cells(line: &str) -> Vec<&str> {
     line.split('|').map(str::trim).collect()
 }
 
-/// The spans of `spans` that fit `width` columns, and how many they use.
-fn take_width(spans: &[Span<'_>], width: usize) -> (Vec<Span<'static>>, usize) {
-    let mut kept = Vec::new();
+/// One table cell and the link tags of its rendered graphemes.
+struct TableCell {
+    line: Line<'static>,
+    tags: Vec<Option<usize>>,
+    links: Vec<InlineLink>,
+}
+
+impl TableCell {
+    fn new(text: &str, base: Style, context: &Context<'_>) -> Self {
+        let (spans, links) = inline(text, base, context);
+        let tags = span_link_tags(&spans, &links);
+        Self {
+            line: Line::from(spans),
+            tags,
+            links,
+        }
+    }
+}
+
+/// Clip a cell to `width` display columns, retaining the tags of exactly the
+/// graphemes that remain visible.
+fn take_tagged_width(cell: &TableCell, width: usize) -> (Line<'static>, Vec<Option<usize>>, usize) {
+    let mut spans = Vec::new();
+    let mut tags = Vec::new();
     let mut used = 0;
-    for span in spans {
+    let mut index = 0;
+    'spans: for span in &cell.line.spans {
         if used >= width {
             break;
         }
         let mut text = String::new();
+        let mut full = false;
         for grapheme in span.content.graphemes(true) {
             let cells = grapheme_width(grapheme);
             if used + cells > width {
+                full = true;
                 break;
             }
             text.push_str(grapheme);
+            tags.push(cell.tags.get(index).copied().flatten());
             used += cells;
+            index += 1;
         }
         if !text.is_empty() {
-            kept.push(Span::styled(text, span.style));
+            spans.push(Span::styled(text, span.style));
+        }
+        if full {
+            break 'spans;
         }
     }
-    (kept, used)
+    (Line::from(spans), tags, used)
 }
 
 fn inline_width(spans: &[Span<'_>]) -> usize {
@@ -517,19 +583,18 @@ impl Rendered {
         rows.push(
             header
                 .iter()
-                .map(|cell| inline(cell, context.style.heading, context).0)
+                .map(|cell| TableCell::new(cell, context.style.heading, context))
                 .collect::<Vec<_>>(),
         );
         for (_, cells) in &body {
             rows.push(
                 (0..columns)
                     .map(|index| {
-                        inline(
+                        TableCell::new(
                             cells.get(index).copied().unwrap_or(""),
                             context.style.text,
                             context,
                         )
-                        .0
                     })
                     .collect::<Vec<_>>(),
             );
@@ -537,7 +602,7 @@ impl Rendered {
         let mut widths: Vec<usize> = (0..columns)
             .map(|column| {
                 rows.iter()
-                    .map(|row| inline_width(&row[column]))
+                    .map(|row| inline_width(&row[column].line.spans))
                     .max()
                     .unwrap_or(0)
             })
@@ -564,16 +629,20 @@ impl Rendered {
         ranges.extend(body.iter().map(|(range, _)| range.clone()));
         for (row, range) in rows.iter().zip(ranges) {
             let mut line = Vec::new();
-            for (column, cells) in row.iter().enumerate() {
+            let mut offset = 0;
+            for (column, cell) in row.iter().enumerate() {
                 if column > 0 {
                     line.push(Span::styled(" │ ".to_owned(), context.style.marker));
+                    offset += 3;
                 }
-                let (mut clipped, used) = take_width(cells, widths[column]);
-                line.append(&mut clipped);
+                let (clipped, tags, used) = take_tagged_width(cell, widths[column]);
+                self.record_links(self.lines.len(), offset, &clipped, &tags, &cell.links);
+                line.extend(clipped.spans);
                 // Every column but the last keeps its width, so the rules line up.
                 if column + 1 < columns && used < widths[column] {
                     line.push(Span::raw(" ".repeat(widths[column] - used)));
                 }
+                offset += widths[column];
             }
             self.push(Line::from(line), range, false, false);
         }
@@ -592,16 +661,17 @@ impl Rendered {
     ) {
         let indent = visible_width(prefix);
         let (spans, links) = inline(content, base, context);
-        let tags = link_tags(
-            &links,
-            spans.iter().map(|span| span.content.chars().count()).sum(),
-        );
+        let tags = span_link_tags(&spans, &links);
         let wrapped = wrap_tagged(
             &Line::from(spans),
             width.saturating_sub(indent).max(1),
             &tags,
         );
         for (index, (mut row, row_tags)) in wrapped.into_iter().enumerate() {
+            let painted = self.lines.len();
+            // Record against the content row before adding its prefix. The
+            // prefix's display width is added as the indent below.
+            self.record_links(painted, indent, &row, &row_tags, &links);
             if index == 0 {
                 if !prefix.is_empty() {
                     row.spans
@@ -610,39 +680,58 @@ impl Rendered {
             } else if indent > 0 {
                 row.spans.insert(0, Span::raw(" ".repeat(indent)));
             }
-            let painted = self.lines.len();
-            self.record_links(painted, indent, &row_tags, &links);
             self.push(row, source.clone(), index > 0, false);
         }
     }
 
-    /// Note which columns of `row` hold a link label.
+    /// Note which display columns of `row` hold a link label.
     fn record_links(
         &mut self,
         row: usize,
         indent: usize,
+        line: &Line<'_>,
         tags: &[Option<usize>],
         links: &[InlineLink],
     ) {
-        let mut at = 0;
-        while at < tags.len() {
-            let Some(tag) = tags[at] else {
-                at += 1;
-                continue;
-            };
-            let start = at;
-            while at < tags.len() && tags[at] == Some(tag) {
-                at += 1;
+        if !tags.iter().any(|tag| tag.is_some()) {
+            return;
+        }
+        let graphemes: Vec<&str> = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.graphemes(true))
+            .collect();
+        let mut found = Vec::new();
+        let mut active: Option<(usize, usize)> = None;
+        let mut column = indent;
+        for (index, grapheme) in graphemes.iter().enumerate() {
+            let tag = tags.get(index).copied().flatten();
+            if active.as_ref().map(|(active, _)| *active) != tag {
+                if let Some((link, start)) = active.take()
+                    && let Some(link) = links.get(link)
+                {
+                    found.push(Link {
+                        row,
+                        columns: start..column,
+                        url: link.url.clone(),
+                    });
+                }
+                if let Some(link) = tag {
+                    active = Some((link, column));
+                }
             }
-            let Some(link) = links.get(tag) else {
-                continue;
-            };
-            self.links.push(Link {
+            column = column.saturating_add(grapheme_width(grapheme));
+        }
+        if let Some((link, start)) = active
+            && let Some(link) = links.get(link)
+        {
+            found.push(Link {
                 row,
-                columns: start + indent..at + indent,
+                columns: start..column,
                 url: link.url.clone(),
             });
         }
+        self.links.extend(found);
     }
 }
 
@@ -716,13 +805,13 @@ fn inline(text: &str, base: Style, context: &Context<'_>) -> (Vec<Span<'static>>
         if let Some(destination) = link_at(rest, context.definitions) {
             if !plain.is_empty() {
                 let text = std::mem::take(&mut plain);
-                emitted += text.chars().count();
+                emitted += text.graphemes(true).count();
                 rendered.push(Span::styled(text, base));
             }
-            let width = destination.label.chars().count();
+            let width = destination.label.graphemes(true).count();
             if let Some(url) = destination.url {
                 links.push(InlineLink {
-                    columns: emitted..emitted + width,
+                    graphemes: emitted..emitted + width,
                     url,
                 });
             }
@@ -753,7 +842,7 @@ fn inline(text: &str, base: Style, context: &Context<'_>) -> (Vec<Span<'static>>
         };
         if !plain.is_empty() {
             let text = std::mem::take(&mut plain);
-            emitted += text.chars().count();
+            emitted += text.graphemes(true).count();
             rendered.push(Span::styled(text, base));
         }
         let styled = match marker {
@@ -768,7 +857,7 @@ fn inline(text: &str, base: Style, context: &Context<'_>) -> (Vec<Span<'static>>
         } else {
             unescape(content)
         };
-        emitted += content.chars().count();
+        emitted += content.graphemes(true).count();
         rendered.push(Span::styled(content, base.patch(styled)));
         rest = &rest[end + marker.len()..];
     }
@@ -875,6 +964,93 @@ mod tests {
         );
         assert_eq!(image.lines[0].to_string(), "An diagram inline");
         assert!(image.links.is_empty(), "an image fetches nothing to open");
+    }
+
+    #[test]
+    fn definitions_inside_fences_do_not_resolve_external_links() {
+        let style = MarkdownStyle::default();
+        let rendered = render(
+            "```md\n[docs]: https://bad.example\n```\n\n[docs][docs]\n",
+            80,
+            &style,
+        );
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["[docs]: https://bad.example", "", "[docs][docs]"]
+        );
+        assert!(rendered.links.is_empty());
+    }
+
+    #[test]
+    fn wide_link_labels_use_display_columns() {
+        let style = MarkdownStyle::default();
+        let rendered = render("见[文档](https://example.com)", 80, &style);
+        assert_eq!(rendered.lines[0].to_string(), "见文档");
+        assert_eq!(rendered.link_at(0, 1), None, "the preceding wide glyph");
+        assert_eq!(rendered.link_at(0, 2), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 5), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 6), None, "after the label");
+
+        let wrapped = render("见[文档](https://example.com) 好", 4, &style);
+        assert_eq!(wrapped.link_at(0, 3), Some("https://example.com"));
+        assert_eq!(wrapped.link_at(1, 1), Some("https://example.com"));
+        assert_eq!(wrapped.link_at(0, 1), None);
+        assert_eq!(wrapped.link_at(1, 2), None);
+
+        let emoji = render("a[👩‍💻](https://example.com)b", 80, &style);
+        assert_eq!(emoji.link_at(0, 1), Some("https://example.com"));
+        assert_eq!(emoji.link_at(0, 2), Some("https://example.com"));
+        assert_eq!(emoji.link_at(0, 3), None);
+    }
+
+    #[test]
+    fn table_links_keep_their_hit_regions() {
+        let style = MarkdownStyle::default();
+        let rendered = render(
+            "| [docs](https://example.com) |\n| --- |\n| x |\n",
+            80,
+            &style,
+        );
+        assert_eq!(rendered.lines[0].to_string(), "docs");
+        assert_eq!(rendered.link_at(0, 0), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 3), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 4), None);
+
+        let multiple = render(
+            "| [docs](https://example.com) | [other](https://other.example) |\n| --- | --- |\n| x | y |\n",
+            80,
+            &style,
+        );
+        assert_eq!(multiple.lines[0].to_string(), "docs │ other");
+        assert_eq!(multiple.link_at(0, 3), Some("https://example.com"));
+        assert_eq!(multiple.link_at(0, 4), None, "the column separator");
+        assert_eq!(multiple.link_at(0, 7), Some("https://other.example"));
+        assert_eq!(multiple.link_at(0, 11), Some("https://other.example"));
+        assert_eq!(multiple.link_at(0, 12), None);
+
+        let clipped = render(
+            "| [abcdef](https://example.com) | z |\n| --- | --- |\n| x | y |\n",
+            8,
+            &style,
+        );
+        assert_eq!(clipped.lines[0].to_string(), "abcd │ z");
+        assert_eq!(clipped.link_at(0, 3), Some("https://example.com"));
+        assert_eq!(clipped.link_at(0, 4), None, "the clipped label ends here");
+
+        let wide = render(
+            "| 见[文档](https://example.com) | x |\n| --- | --- |\n| a | b |\n",
+            80,
+            &style,
+        );
+        assert_eq!(wide.lines[0].to_string(), "见文档 │ x");
+        assert_eq!(wide.link_at(0, 1), None);
+        assert_eq!(wide.link_at(0, 2), Some("https://example.com"));
+        assert_eq!(wide.link_at(0, 5), Some("https://example.com"));
+        assert_eq!(wide.link_at(0, 6), None, "the column separator");
     }
 
     // A link keeps its label in the rows and reports the columns the label
