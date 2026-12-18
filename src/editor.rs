@@ -216,6 +216,16 @@ impl Editor {
         self.replace(range, "")
     }
 
+    /// Whether an edit is waiting to be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether an undone edit is waiting to be redone.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Undo the last edit, reporting whether anything was undone.
     pub fn undo(&mut self) -> bool {
         self.history(false)
@@ -1003,5 +1013,22 @@ mod tests {
         assert_eq!(editor.caret(), 15);
         assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed("a👩‍💻"));
         assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed(""));
+    }
+
+    // A view that draws its own status row needs the history state up front.
+    #[test]
+    fn the_history_reports_whether_undo_and_redo_are_waiting() {
+        let mut editor = Editor::new("");
+        assert!(!editor.can_undo() && !editor.can_redo());
+        assert!(editor.insert("draft"));
+        assert!(editor.can_undo());
+        assert!(!editor.can_redo());
+        assert!(editor.undo());
+        assert!(!editor.can_undo());
+        assert!(editor.can_redo());
+        assert!(editor.redo());
+        assert!(editor.can_undo() && !editor.can_redo());
+        assert!(editor.delete_backward());
+        assert!(editor.can_undo());
     }
 }
