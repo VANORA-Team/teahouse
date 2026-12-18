@@ -198,6 +198,17 @@ a selection with Shift and the arrows, and copies it with `y`. The window shows
 that the highlight and the copy come from the same rows, and quitting prints the
 last copy after the terminal is restored.
 
+## Draw without a terminal
+
+```sh
+cargo run --locked --example headless
+```
+
+`headless` paints a document window into a `TestBackend`, prints the buffer it
+got back, appends a block and paints again. The same calls run in a unit test, in
+CI or on a machine with no terminal, which is how a view can be checked without a
+TTY in the loop.
+
 ## Measure a document
 
 ```sh
