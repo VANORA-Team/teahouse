@@ -480,6 +480,8 @@ struct ComponentState {
     visible: bool,
     path: Vec<usize>,
     custom: Option<Box<Mounted>>,
+    /// The measurement epoch and width a scroll region laid its content out at.
+    measured_at: Option<(u64, u16)>,
 }
 
 impl ComponentState {
@@ -494,6 +496,7 @@ impl ComponentState {
             visible: true,
             path: Vec::new(),
             custom: None,
+            measured_at: None,
         }
     }
 }
@@ -620,7 +623,15 @@ impl Panel {
         self.invalidation.changed().await;
     }
 
-    fn mount(&mut self, replaced: bool) {
+    fn mount(&mut self, replaced: bool) -> bool {
+        let changed = self.mount_tree(replaced);
+        if changed {
+            self.invalidation.bump_measure();
+        }
+        changed
+    }
+
+    fn mount_tree(&mut self, replaced: bool) -> bool {
         fn visit(
             widget: &mut Widget,
             invalidation: &Arc<Invalidation>,
@@ -678,7 +689,7 @@ impl Panel {
 
         self.focus_order.clear();
         let mut visited = HashSet::new();
-        visit(
+        let changed = visit(
             &mut self.root,
             &self.invalidation,
             replaced,
@@ -691,6 +702,7 @@ impl Panel {
         if self.focus.as_ref().is_none_or(|id| !visited.contains(id)) {
             self.focus.clone_from(&self.focus_order.first().cloned());
         }
+        changed
     }
 
     pub fn focus(&mut self, id: &str) -> bool {
@@ -840,6 +852,7 @@ impl Panel {
             theme: &self.theme,
             components: &mut self.components,
             hits: &mut self.hits,
+            measure_epoch: self.invalidation.measure_epoch(),
         };
         painter.paint(
             &self.root,
@@ -1143,6 +1156,7 @@ struct Painter<'a, 'frame> {
     theme: &'a Theme,
     components: &'a mut HashMap<String, ComponentState>,
     hits: &'a mut Vec<Hit>,
+    measure_epoch: u64,
 }
 
 impl Painter<'_, '_> {
@@ -1313,9 +1327,16 @@ impl Painter<'_, '_> {
             }
             Kind::Scroll { id, content } => {
                 let viewport = usize::from(rect.height);
-                // Content is laid out at this width, so measure it before the
-                // scroll bounds and every intrinsic row below it are computed.
-                content.measure_rows(rect.width, self.components);
+                // Measure before the scroll bounds and every intrinsic row
+                // below them are computed, and only when the tree or the width
+                // changed since the rows in the widgets were measured.
+                let measured_at = self.components.get(id).and_then(|state| state.measured_at);
+                if measured_at != Some((self.measure_epoch, rect.width)) {
+                    content.measure_rows(rect.width, self.components);
+                    if let Some(state) = self.components.get_mut(id) {
+                        state.measured_at = Some((self.measure_epoch, rect.width));
+                    }
+                }
                 let content_height = content.natural_height().max(viewport);
                 let mut content_bounds = Bounds {
                     y: 0,

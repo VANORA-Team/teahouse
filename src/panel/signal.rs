@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -248,6 +248,9 @@ impl Subscription {
 pub(super) struct Invalidation {
     dirty: AtomicBool,
     bindings: AtomicBool,
+    /// Bumped when the layout a measurement depends on changes, so a viewport
+    /// can keep the rows it measured for an unchanged tree and width.
+    measured: AtomicU64,
     wake: Notify,
 }
 
@@ -256,6 +259,22 @@ impl Invalidation {
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify_one();
         }
+    }
+
+    /// Record that measurements taken before are stale without asking for a
+    /// frame, for a rebuild that is already being drawn.
+    pub(super) fn bump_measure(&self) {
+        self.measured.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Record stale measurements and schedule a frame for the new layout.
+    pub(super) fn remeasure(&self) {
+        self.bump_measure();
+        self.invalidate();
+    }
+
+    pub(super) fn measure_epoch(&self) -> u64 {
+        self.measured.load(Ordering::Acquire)
     }
 
     // A component or theme repaint needs no binding reconciliation.

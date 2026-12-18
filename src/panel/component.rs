@@ -47,6 +47,16 @@ impl ComponentWake {
         panel.0.invalidate();
         true
     }
+
+    /// Report that the rows this control needs changed, which measures the
+    /// surrounding scroll region again on the next frame.
+    pub fn remeasure(&self) -> bool {
+        let Some(panel) = self.0.upgrade() else {
+            return false;
+        };
+        panel.0.remeasure();
+        true
+    }
 }
 
 /// A retained control. Its identity is the combination of widget id and Rust

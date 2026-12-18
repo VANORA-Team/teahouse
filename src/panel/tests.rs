@@ -678,6 +678,75 @@ fn wrapped_text_reserves_its_rows_and_breaks_wide_words() {
     assert_eq!(plain.backend().buffer()[(0, 1)].symbol(), "X");
 }
 
+// A viewport keeps the rows it measured while its tree and width are unchanged,
+// and a control that grows asks for the new rows through its wake handle.
+#[tokio::test]
+async fn measured_rows_are_reused_until_the_tree_or_a_control_changes() {
+    use std::sync::mpsc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    };
+
+    struct Growing {
+        rows: Arc<AtomicU16>,
+        measures: Arc<AtomicUsize>,
+        wake: mpsc::Sender<ComponentWake>,
+    }
+
+    impl Component for Growing {
+        fn measure(&mut self, _: u16) -> Option<u16> {
+            self.measures.fetch_add(1, Ordering::AcqRel);
+            Some(self.rows.load(Ordering::Acquire))
+        }
+
+        fn mounted(&mut self, wake: ComponentWake) {
+            self.wake.send(wake).unwrap();
+        }
+
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+    }
+
+    let rows = Arc::new(AtomicU16::new(2));
+    let measures = Arc::new(AtomicUsize::new(0));
+    let (start, wake) = mpsc::channel();
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::component(
+                "grow",
+                Growing {
+                    rows: Arc::clone(&rows),
+                    measures: Arc::clone(&measures),
+                    wake: start,
+                },
+            ),
+            Widget::input("after", "X"),
+        ]),
+    ));
+    let wake = wake.try_recv().unwrap();
+
+    let first = paint(&mut panel, 10, 6);
+    assert_eq!(first.backend().buffer()[(0, 2)].symbol(), "X");
+    assert_eq!(measures.load(Ordering::Acquire), 1);
+
+    // A repaint without a tree change reuses the rows it already reserved.
+    rows.store(4, Ordering::Release);
+    let reuse = paint(&mut panel, 10, 6);
+    assert_eq!(reuse.backend().buffer()[(0, 2)].symbol(), "X");
+    assert_eq!(measures.load(Ordering::Acquire), 1, "no second measurement");
+
+    // The control reports the new rows through its wake handle.
+    assert!(wake.remeasure());
+    let measured = paint(&mut panel, 10, 6);
+    assert_eq!(measured.backend().buffer()[(0, 4)].symbol(), "X");
+    assert_eq!(measures.load(Ordering::Acquire), 2);
+
+    // A width change measures again as well.
+    paint(&mut panel, 20, 6);
+    assert_eq!(measures.load(Ordering::Acquire), 3);
+}
+
 // A row places each child in the rows that child needs; stretching is the
 // default and keeps the height the row was given.
 #[test]

@@ -121,7 +121,9 @@ let status = Widget::reactive(move || {
   `Panel::component` and `component_mut` provide typed access to the instance.
   A viewport that scrolls a taller control passes the rows it hides as
   `ComponentContext::content_offset`, and `content_row` maps a screen row to
-  the control's own row.
+  the control's own row. A viewport measures its content again only when the
+  tree or the width it lays out at changes; call `ComponentWake::remeasure`
+  when the rows a control needs change.
 - `Editor::new(text)` takes the initial draft. It wraps by grapheme, accepts
   multiline pastes as one edit and reports changes through `PanelEvent`.
   Ctrl+Enter submits when the terminal distinguishes it from Enter. Hosts can
