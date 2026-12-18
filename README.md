@@ -172,7 +172,9 @@ long document paints without touching the tail; `line_count` and `row_of_block`
 give the geometry a scrollbar or an anchor needs. A width change re-renders
 every block; nothing else does. `with_cache_limit` bounds the rows kept between
 calls: the blocks a call lays out stay, and the least recently used ones go
-first.
+first. `row_text` reads one painted row back as plain text, which is what a copy
+or a diagnostic shows, and `find` returns the rows that contain a needle without
+case, paying for the whole document because search reads every row.
 
 ## Bind a view to a value
 

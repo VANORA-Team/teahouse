@@ -301,6 +301,55 @@ impl Document {
         rows
     }
 
+    /// The plain text of the row at `row` when it is laid out at `width`.
+    ///
+    /// A caller copying a selection or reporting what it found reads rows
+    /// through this, so the text always matches what was painted.
+    pub fn row_text(&mut self, row: usize, width: u16) -> Option<String> {
+        self.begin_call();
+        let mut start = 0;
+        let mut text = None;
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+            let block = &self.blocks[index];
+            let end = start + block.rows.len();
+            if row < end {
+                text = block.rows.get(row - start).map(ToString::to_string);
+                break;
+            }
+            start = end;
+        }
+        self.enforce_cache();
+        text
+    }
+
+    /// The rows that contain `needle`, compared without case, laid out at
+    /// `width`.
+    ///
+    /// Every block is laid out to answer this, because a block's rows are what
+    /// search reads; a viewport that only paints a window still pays for the
+    /// whole document here.
+    pub fn find(&mut self, needle: &str, width: u16) -> Vec<usize> {
+        let needle = needle.to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        self.begin_call();
+        let mut found = Vec::new();
+        let mut row = 0;
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+            for line in self.blocks[index].rows.iter() {
+                if line.to_string().to_lowercase().contains(&needle) {
+                    found.push(row);
+                }
+                row += 1;
+            }
+        }
+        self.enforce_cache();
+        found
+    }
+
     /// The index of the first row the block at `index` starts on at `width`, or
     /// `None` when `index` is past the last block.
     ///
@@ -592,5 +641,33 @@ mod tests {
 
         assert_eq!(document.block_rows(1, 20).map(|rows| rows.len()), Some(2));
         assert_eq!(document.cached_rows(), 2, "the first block made room");
+    }
+
+    #[test]
+    fn a_row_reads_back_as_the_text_it_painted() {
+        let mut document = Document::new();
+        document.push_text("first line");
+        document.push_markdown("# Heading\n\nbody");
+        let rows = document.rows(7);
+        for (index, line) in rows.iter().enumerate() {
+            assert_eq!(
+                document.row_text(index, 7).as_deref(),
+                Some(line.to_string().as_str())
+            );
+        }
+        assert_eq!(document.row_text(rows.len(), 7), None);
+    }
+
+    #[test]
+    fn search_reports_every_matching_row_without_case() {
+        let mut document = Document::new();
+        document.push_text("Alpha");
+        document.push_markdown("middle\n\nalpha again");
+        // "Alpha" is row 0; the markdown is "middle", a blank row, then the
+        // line that matches again.
+        assert_eq!(document.find("ALPHA", 20), vec![0, 3]);
+        assert_eq!(document.find("middle", 20), vec![1]);
+        assert!(document.find("", 20).is_empty());
+        assert!(document.find("missing", 20).is_empty());
     }
 }
