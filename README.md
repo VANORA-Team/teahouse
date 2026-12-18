@@ -128,6 +128,18 @@ arrows move the highlight, Tab enters and accepts a candidate, Enter in the
 input keeps the best match, and each accepted word joins the log above. Esc
 quits.
 
+## Own the editor buffer
+
+```sh
+cargo run --locked --example editor
+```
+
+`editor` keeps the draft in an `Editor` and paints it itself: a gutter with line
+numbers, the selected bytes reversed, the caret where the terminal cursor goes,
+and a status row built from `caret`, `selection`, `can_undo` and `can_redo`. The
+application hands the editor the keys directly, so one buffer feeds both the
+editing and the painting.
+
 ## Stream a document
 
 `Document` keeps a list of blocks and renders them to rows at a width. A block
