@@ -128,6 +128,26 @@ arrows move the highlight, Tab enters and accepts a candidate, Enter in the
 input keeps the best match, and each accepted word joins the log above. Esc
 quits.
 
+## Stream a document
+
+`Document` keeps a list of blocks and renders them to rows at a width. A block
+is plain text or Markdown, and each block keeps its own cached rows: pushing or
+replacing one block re-renders only that block, and the rows of an unchanged
+block stay the same allocation.
+
+```rust
+use teahouse::Document;
+
+let mut document = Document::new();
+document.push_markdown("# Notes");
+document.push_text("A paragraph that wraps at the width it is given.");
+let rows = document.rows(40);
+```
+
+`replace` swaps a block's source and `block_rows` hands back one block's cached
+rows, which is what a viewport needs to paint or scroll a single block again.
+A width change re-renders every block; nothing else does.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.

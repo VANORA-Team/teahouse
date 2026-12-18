@@ -2,6 +2,7 @@
 
 pub mod capabilities;
 pub mod completion;
+pub mod document;
 pub mod editor;
 pub mod frame;
 pub mod main_screen;
@@ -18,6 +19,7 @@ pub mod virtual_list;
 pub use capabilities::{ColorDepth, TerminalCapabilities};
 pub use completion::Completion;
 pub use crossterm;
+pub use document::{BlockKind, Document};
 pub use editor::Editor;
 pub use frame::FrameClock;
 pub use markdown::{MarkdownStyle, lines as markdown_lines};
