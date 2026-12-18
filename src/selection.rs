@@ -3,21 +3,92 @@
 use std::ops::Range;
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::document::Document;
+use crate::{document::Document, text::grapheme_width};
 
 /// The text a reader selected between two points of a laid-out document.
 ///
-/// A point is a row and a column in that row's plain text, both counted from
-/// zero, so a selection survives scrolling: it names rows, not the window that
-/// showed them. [`Selection::text`] reads the rows back through
-/// [`Document::row_text`], which means it copies exactly what was painted, and
-/// a selection drawn backwards copies the same text as the same range drawn
-/// forwards.
+/// A point is a row and a zero-based character column in that row's plain text.
+/// Endpoints inside a grapheme expand to its complete boundary, so copying never
+/// splits a cluster. A selection survives scrolling because it names rows, not
+/// the window that showed them. [`Selection::text`] reads the rows back through
+/// [`Document::row_text`], and a selection drawn backwards copies the same text
+/// as the same range drawn forwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     anchor: (usize, usize),
     cursor: (usize, usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Boundary {
+    byte: usize,
+    character: usize,
+    column: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Bias {
+    Start,
+    End,
+}
+
+/// Resolve a character column to a complete grapheme boundary.
+///
+/// Start endpoints round down and end endpoints round up when they fall inside
+/// a grapheme. The display column is carried alongside the text position so
+/// painting can use the same selection without slicing a cluster.
+fn boundary(text: &str, column: usize, bias: Bias) -> Boundary {
+    let mut character: usize = 0;
+    let mut display: usize = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if column == character {
+            return Boundary {
+                byte: index,
+                character,
+                column: display,
+            };
+        }
+        let next_character = character.saturating_add(grapheme.chars().count());
+        let next_display = display.saturating_add(grapheme_width(grapheme));
+        if column < next_character {
+            return match bias {
+                Bias::Start => Boundary {
+                    byte: index,
+                    character,
+                    column: display,
+                },
+                Bias::End => Boundary {
+                    byte: index + grapheme.len(),
+                    character: next_character,
+                    column: next_display,
+                },
+            };
+        }
+        character = next_character;
+        display = next_display;
+        if column == character {
+            return Boundary {
+                byte: index + grapheme.len(),
+                character,
+                column: display,
+            };
+        }
+    }
+    Boundary {
+        byte: text.len(),
+        character,
+        column: display,
+    }
+}
+
+struct RowSelection {
+    row: usize,
+    text: String,
+    bytes: Range<usize>,
+    characters: Range<usize>,
+    cells: Range<usize>,
 }
 
 impl Selection {
@@ -62,32 +133,45 @@ impl Selection {
 
     /// The selected text laid out at `width`.
     ///
-    /// The first row contributes from the anchor column on, the rows between
-    /// contribute whole, and the last row stops at the cursor column. A column
-    /// past the end of its row clamps, so a click beyond a short line still
-    /// copies that line rather than nothing.
+    /// The first row contributes from the anchor character column on, the rows
+    /// between contribute whole, and the last row stops at the cursor character
+    /// column. Endpoints inside a grapheme expand to its complete boundary, and
+    /// a column past the end of its row clamps to the row's end.
     pub fn text(&self, document: &mut Document, width: u16) -> String {
+        self.selected_rows(document, width)
+            .into_iter()
+            .map(|row| row.text[row.bytes].to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Map the selection to text, character and display-cell ranges for each
+    /// row. All three views come from one pair of grapheme-safe endpoints.
+    fn selected_rows(&self, document: &mut Document, width: u16) -> Vec<RowSelection> {
         if self.is_empty() {
-            return String::new();
+            return Vec::new();
         }
         let (start, end) = self.ordered();
-        let mut lines = Vec::new();
+        let mut selected = Vec::new();
         for row in start.0..=end.0 {
             let Some(text) = document.row_text(row, width) else {
                 break;
             };
-            let characters: Vec<char> = text.chars().collect();
-            let from = if row == start.0 { start.1 } else { 0 };
-            let to = if row == end.0 {
-                end.1
-            } else {
-                characters.len()
-            };
-            let to = to.min(characters.len());
-            let from = from.min(to);
-            lines.push(characters[from..to].iter().collect::<String>());
+            let from = boundary(&text, if row == start.0 { start.1 } else { 0 }, Bias::Start);
+            let to = boundary(
+                &text,
+                if row == end.0 { end.1 } else { usize::MAX },
+                Bias::End,
+            );
+            selected.push(RowSelection {
+                row,
+                bytes: from.byte.min(to.byte)..to.byte,
+                characters: from.character.min(to.character)..to.character,
+                cells: from.column.min(to.column)..to.column,
+                text,
+            });
         }
-        lines.join("\n")
+        selected
     }
 
     /// The source behind the rows the selection touches.
@@ -102,34 +186,22 @@ impl Selection {
         document.source_of(self.rows(), width)
     }
 
-    /// The columns the selection highlights, one entry per row it touches.
-    ///
-    /// The columns count characters of the row's plain text, the same unit
-    /// [`Selection::text`] copies in, so a highlight and a copy agree.
+    /// The character columns the selection highlights, one entry per row it
+    /// touches. These are the same text units used by [`Selection::text`];
+    /// [`Selection::paint`] translates them to display cells.
     pub fn spans(&self, document: &mut Document, width: u16) -> Vec<(usize, Range<usize>)> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let (start, end) = self.ordered();
-        let mut spans = Vec::new();
-        for row in start.0..=end.0 {
-            let Some(text) = document.row_text(row, width) else {
-                break;
-            };
-            let len = text.chars().count();
-            let from = if row == start.0 { start.1.min(len) } else { 0 };
-            let to = if row == end.0 { end.1.min(len) } else { len };
-            spans.push((row, from.min(to)..to));
-        }
-        spans
+        self.selected_rows(document, width)
+            .into_iter()
+            .map(|row| (row.row, row.characters))
+            .collect()
     }
 
     /// Paint the selection over the rows a window shows.
     ///
     /// `window` is where the viewport sits and `offset` is the document row it
     /// starts at, which is what a scrolled caller already tracks; rows outside
-    /// the window are left alone. Columns are clipped to the window, so a
-    /// wrapped row never writes past its rectangle.
+    /// the window are left alone. Character ranges are translated to display
+    /// cells using each grapheme's width, then clipped to the window.
     pub fn paint(
         &self,
         document: &mut Document,
@@ -139,12 +211,14 @@ impl Selection {
         buffer: &mut Buffer,
         style: Style,
     ) {
-        for (row, columns) in self.spans(document, width) {
-            if row < offset || row >= offset + usize::from(window.height) {
+        for selected in self.selected_rows(document, width) {
+            if selected.row < offset || selected.row >= offset + usize::from(window.height) {
                 continue;
             }
-            let y = window.y + u16::try_from(row - offset).unwrap_or_default();
-            for column in columns {
+            let y = window
+                .y
+                .saturating_add(u16::try_from(selected.row - offset).unwrap_or_default());
+            for column in selected.cells {
                 let x = window
                     .x
                     .saturating_add(u16::try_from(column).unwrap_or(u16::MAX));
@@ -200,6 +274,19 @@ mod tests {
                 "{anchor:?} to {cursor:?}"
             );
         }
+    }
+
+    #[test]
+    fn ending_at_the_start_of_a_row_adds_no_character_from_that_row() {
+        let mut document = Document::new();
+        document.push_text("ab\ncd");
+        let mut selection = Selection::new(0, 1);
+        selection.extend(1, 0);
+        assert_eq!(selection.text(&mut document, 20), "b\n");
+        assert_eq!(
+            selection.spans(&mut document, 20),
+            vec![(0, 1..2), (1, 0..0)]
+        );
     }
 
     #[test]
@@ -304,6 +391,46 @@ mod tests {
             Some(Color::Red),
             "row 1 stops at its cursor column"
         );
+    }
+
+    #[test]
+    fn wide_columns_highlight_the_cells_they_occupy() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+
+        let mut document = Document::new();
+        document.push_text("界x");
+        let mut selection = Selection::new(0, 1);
+        selection.extend(0, 2);
+        assert_eq!(selection.text(&mut document, 20), "x");
+        assert_eq!(selection.spans(&mut document, 20), vec![(0, 1..2)]);
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buffer.set_string(0, 0, "界x", Style::default());
+        selection.paint(
+            &mut document,
+            20,
+            Rect::new(0, 0, 4, 1),
+            0,
+            &mut buffer,
+            Style::default().fg(Color::Red),
+        );
+        assert_eq!(buffer[(2, 0)].style().fg, Some(Color::Red));
+        assert_ne!(buffer[(1, 0)].style().fg, Some(Color::Red));
+
+        let mut whole = Selection::new(0, 0);
+        whole.extend(0, 1);
+        assert_eq!(whole.text(&mut document, 20), "界");
+        assert_eq!(whole.spans(&mut document, 20), vec![(0, 0..1)]);
+    }
+
+    #[test]
+    fn selection_endpoints_never_split_a_joined_grapheme() {
+        let mut document = Document::new();
+        document.push_text("a👩‍💻b");
+        let mut selection = Selection::new(0, 1);
+        selection.extend(0, 3);
+        assert_eq!(selection.text(&mut document, 20), "👩‍💻");
+        assert_eq!(selection.spans(&mut document, 20), vec![(0, 1..4)]);
     }
 
     #[test]

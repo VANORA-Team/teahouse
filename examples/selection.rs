@@ -4,7 +4,8 @@
 //! extends a selection from where it started, and `y` copies what the selection
 //! covers. The rows come from `Document::rows_from`, so only the window is laid
 //! out, and the highlight comes from `Selection::paint`, so it names the same
-//! characters a copy takes. Esc quits and prints the last copy.
+//! text columns a copy takes, translating them to display cells for painting.
+//! Esc quits and prints the last copy.
 
 use std::time::Instant;
 
@@ -19,7 +20,9 @@ use teahouse::{
         terminal,
     },
     ratatui::{layout::Rect, style::Style, widgets::Paragraph},
+    text::grapheme_width,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -154,7 +157,15 @@ async fn main() -> Result<()> {
                                 Style::new().reversed(),
                             );
                         } else {
-                            mark_caret(frame.buffer_mut(), area, offset, caret_row, caret_column);
+                            mark_caret(
+                                &mut document,
+                                size.0,
+                                frame.buffer_mut(),
+                                area,
+                                offset,
+                                caret_row,
+                                caret_column,
+                            );
                         }
                     });
                 },
@@ -201,16 +212,73 @@ fn step(
         _ => row,
     };
     let line = document.row_text(row, width).unwrap_or_default();
-    let len = line.chars().count();
     let column = match key.code {
-        KeyCode::Left => column.saturating_sub(1),
-        KeyCode::Right => (column + 1).min(len.saturating_sub(1)),
-        _ => column.min(len.saturating_sub(1)),
+        KeyCode::Left => move_column(&line, column, false),
+        KeyCode::Right => move_column(&line, column, true),
+        _ => column.min(last_caret_column(&line)),
     };
     (row, column)
 }
 
+/// Move by one whole grapheme, expressed in character columns.
+fn move_column(line: &str, column: usize, forward: bool) -> usize {
+    let mut boundaries: Vec<usize> = vec![0];
+    let mut current: usize = 0;
+    for grapheme in line.graphemes(true) {
+        current = current.saturating_add(grapheme.chars().count());
+        boundaries.push(current);
+    }
+    let column = column.min(current);
+    let last = boundaries
+        .get(boundaries.len().saturating_sub(2))
+        .copied()
+        .unwrap_or(0);
+    if forward {
+        boundaries
+            .into_iter()
+            .find(|boundary| *boundary > column)
+            .unwrap_or(current)
+            .min(last)
+    } else {
+        boundaries
+            .into_iter()
+            .rev()
+            .find(|boundary| *boundary < column)
+            .unwrap_or(0)
+    }
+}
+
+/// The last addressable caret column, without splitting the final grapheme.
+fn last_caret_column(line: &str) -> usize {
+    let mut boundaries: Vec<usize> = vec![0];
+    let mut current: usize = 0;
+    for grapheme in line.graphemes(true) {
+        current = current.saturating_add(grapheme.chars().count());
+        boundaries.push(current);
+    }
+    boundaries
+        .get(boundaries.len().saturating_sub(2))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Convert a character-column caret to the terminal cell it occupies.
+fn display_column(line: &str, column: usize) -> usize {
+    let mut characters: usize = 0;
+    let mut display: usize = 0;
+    for grapheme in line.graphemes(true) {
+        if characters >= column {
+            break;
+        }
+        display = display.saturating_add(grapheme_width(grapheme));
+        characters = characters.saturating_add(grapheme.chars().count());
+    }
+    display
+}
+
 fn mark_caret(
+    document: &mut Document,
+    width: u16,
     buffer: &mut teahouse::ratatui::buffer::Buffer,
     area: teahouse::ratatui::layout::Rect,
     offset: usize,
@@ -220,6 +288,8 @@ fn mark_caret(
     if row < offset || row >= offset + usize::from(area.height) {
         return;
     }
+    let line = document.row_text(row, width).unwrap_or_default();
+    let column = display_column(&line, column);
     let y = area.y + u16::try_from(row - offset).unwrap_or_default();
     let x = area
         .x
