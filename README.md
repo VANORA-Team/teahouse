@@ -96,6 +96,38 @@ whether it shows source as written. `Rendered::source_of` turns a range of rows
 back into the Markdown the author wrote, which is what copying a selection as
 source needs.
 
+```sh
+cargo run --locked --example markdown
+```
+
+`markdown` renders a document that exercises the whole subset, colors it from
+every `MarkdownStyle` field, boxes one fenced block through a custom
+`FenceRenderer` and leaves another verbatim. Page Up and Page Down scroll, Esc
+quits.
+
+## See the layout builders
+
+```sh
+cargo run --locked --example layout
+```
+
+`layout` switches between five variants: children placed by `align` in a tall
+row, fixed children spread by `justify`, three children sharing a short row with
+and without `shrink`, a paragraph wrapped by `wrap`, and a surface whose
+`rows_for` reservation matches the rows it paints. Press 1–5 to switch and Esc
+to quit.
+
+## Try the completion list
+
+```sh
+cargo run --locked --example completion
+```
+
+`completion` filters a word catalog from an input inside one focus group. The
+arrows move the highlight, Tab enters and accepts a candidate, Enter in the
+input keeps the best match, and each accepted word joins the log above. Esc
+quits.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
