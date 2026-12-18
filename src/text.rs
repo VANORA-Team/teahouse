@@ -1,5 +1,7 @@
 //! Terminal escape and display-width helpers.
 
+use std::ops::Range;
+
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -165,7 +167,31 @@ pub fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
 /// when they fit. A word longer than the row is broken between graphemes, and
 /// a grapheme wider than the row still takes a row of its own.
 pub fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
-    let width = width.max(1);
+    tagged_rows::<()>(line, width, &[])
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// Break `line` into rows and carry one tag per grapheme alongside.
+///
+/// `tags` holds one entry per grapheme of `line`. Every row reports the tags of
+/// the graphemes it kept, which is how a caller maps a painted column back to
+/// the thing that produced it, such as the link a label stands for.
+pub fn wrap_tagged<T: Clone>(
+    line: &Line<'_>,
+    width: usize,
+    tags: &[T],
+) -> Vec<(Line<'static>, Vec<T>)> {
+    tagged_rows(line, width, tags)
+}
+
+/// Break `line` into rows, keeping the tags of the graphemes each row holds.
+fn tagged_rows<T: Clone>(
+    line: &Line<'_>,
+    width: usize,
+    tags: &[T],
+) -> Vec<(Line<'static>, Vec<T>)> {
     let mut graphemes: Vec<(String, Style)> = Vec::new();
     for span in &line.spans {
         let style = line.style.patch(span.style);
@@ -173,7 +199,25 @@ pub fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
             graphemes.push((grapheme.to_owned(), style));
         }
     }
-    let mut rows = Vec::new();
+    row_ranges(&graphemes, width)
+        .into_iter()
+        .map(|range| {
+            let spans = graphemes[range.clone()]
+                .iter()
+                .map(|(text, style)| Span::styled(text.clone(), *style))
+                .collect::<Vec<_>>();
+            let from = range.start.min(tags.len());
+            let to = range.end.min(tags.len());
+            let kept = tags.get(from..to).map(<[T]>::to_vec).unwrap_or_default();
+            (Line::from(spans), kept)
+        })
+        .collect()
+}
+
+/// The grapheme ranges `graphemes` breaks into at `width` columns.
+fn row_ranges(graphemes: &[(String, Style)], width: usize) -> Vec<Range<usize>> {
+    let width = width.max(1);
+    let mut ranges = Vec::new();
     let mut start = 0;
     while start < graphemes.len() {
         let mut columns = 0;
@@ -208,18 +252,10 @@ pub fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
             end = start + 1;
             next = end;
         }
-        rows.push(Line::from(
-            graphemes[start..end]
-                .iter()
-                .map(|(text, style)| Span::styled(text.clone(), *style))
-                .collect::<Vec<_>>(),
-        ));
+        ranges.push(start..end);
         start = next;
     }
-    if rows.is_empty() {
-        rows.push(Line::default());
-    }
-    rows
+    ranges
 }
 
 #[cfg(test)]
@@ -286,5 +322,27 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(rows, ["abcd", "efgh"]);
+    }
+
+    #[test]
+    fn tags_follow_the_graphemes_their_row_keeps() {
+        let line = Line::raw("abc def");
+        let tags = [0, 0, 0, 1, 1, 1, 1];
+        let rows: Vec<(String, Vec<i32>)> = wrap_tagged(&line, 3, &tags)
+            .into_iter()
+            .map(|(row, tags)| (row.to_string(), tags))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("abc".to_owned(), vec![0, 0, 0]),
+                ("def".to_owned(), vec![1, 1, 1])
+            ]
+        );
+
+        // Too few tags leave a row without them rather than panicking.
+        let rows = wrap_tagged(&Line::raw("ab cd"), 2, &[7]);
+        assert_eq!(rows[0].1, [7]);
+        assert!(rows[1].1.is_empty());
     }
 }

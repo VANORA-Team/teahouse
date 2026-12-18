@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::{grapheme_width, visible_width, wrap_line};
+use crate::text::{grapheme_width, visible_width, wrap_tagged};
 
 /// The styles a rendered document uses. Every field defaults to a modifier, so
 /// a document reads without color on a monochrome terminal.
@@ -112,9 +112,31 @@ pub struct SourceRow {
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub rows: Vec<SourceRow>,
+    /// Where each link label landed, so a click can open the destination.
+    pub links: Vec<Link>,
+}
+
+/// One link label as it was painted.
+///
+/// The columns count from the first column of `row` and follow the label even
+/// when the paragraph around it wrapped. A label split across rows reports one
+/// entry per row, so a hit anywhere on it finds the destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub row: usize,
+    pub columns: Range<usize>,
+    pub url: String,
 }
 
 impl Rendered {
+    /// The destination of the link at `row`, `column`, when one is painted there.
+    pub fn link_at(&self, row: usize, column: usize) -> Option<&str> {
+        self.links
+            .iter()
+            .find(|link| link.row == row && link.columns.contains(&column))
+            .map(|link| link.url.as_str())
+    }
+
     /// The source text of `rows`, which is what copying a rendered selection
     /// as Markdown needs.
     ///
@@ -258,6 +280,27 @@ pub fn render_with(
     rendered
 }
 
+/// One tag per character of a line: which link, if any, produced it.
+fn link_tags(links: &[InlineLink], characters: usize) -> Vec<Option<usize>> {
+    let mut tags = vec![None; characters];
+    for (index, link) in links.iter().enumerate() {
+        for tag in tags
+            .iter_mut()
+            .take(link.columns.end.min(characters))
+            .skip(link.columns.start)
+        {
+            *tag = Some(index);
+        }
+    }
+    tags
+}
+
+/// A link the inline parser found, in characters of the line it produced.
+struct InlineLink {
+    columns: Range<usize>,
+    url: String,
+}
+
 /// A fenced block's marker: its character and how many of them opened it.
 #[derive(Clone, Copy)]
 struct Fence {
@@ -399,13 +442,15 @@ impl Rendered {
         rows.push(
             header
                 .iter()
-                .map(|cell| inline(cell, style.heading, style))
+                .map(|cell| inline(cell, style.heading, style).0)
                 .collect::<Vec<_>>(),
         );
         for (_, cells) in &body {
             rows.push(
                 (0..columns)
-                    .map(|index| inline(cells.get(index).copied().unwrap_or(""), style.text, style))
+                    .map(|index| {
+                        inline(cells.get(index).copied().unwrap_or(""), style.text, style).0
+                    })
                     .collect::<Vec<_>>(),
             );
         }
@@ -466,9 +511,17 @@ impl Rendered {
         source: Range<usize>,
     ) {
         let indent = visible_width(prefix);
-        let spans = inline(content, base, style);
-        let wrapped = wrap_line(&Line::from(spans), width.saturating_sub(indent).max(1));
-        for (index, mut row) in wrapped.into_iter().enumerate() {
+        let (spans, links) = inline(content, base, style);
+        let tags = link_tags(
+            &links,
+            spans.iter().map(|span| span.content.chars().count()).sum(),
+        );
+        let wrapped = wrap_tagged(
+            &Line::from(spans),
+            width.saturating_sub(indent).max(1),
+            &tags,
+        );
+        for (index, (mut row, row_tags)) in wrapped.into_iter().enumerate() {
             if index == 0 {
                 if !prefix.is_empty() {
                     row.spans
@@ -477,7 +530,38 @@ impl Rendered {
             } else if indent > 0 {
                 row.spans.insert(0, Span::raw(" ".repeat(indent)));
             }
+            let painted = self.lines.len();
+            self.record_links(painted, indent, &row_tags, &links);
             self.push(row, source.clone(), index > 0, false);
+        }
+    }
+
+    /// Note which columns of `row` hold a link label.
+    fn record_links(
+        &mut self,
+        row: usize,
+        indent: usize,
+        tags: &[Option<usize>],
+        links: &[InlineLink],
+    ) {
+        let mut at = 0;
+        while at < tags.len() {
+            let Some(tag) = tags[at] else {
+                at += 1;
+                continue;
+            };
+            let start = at;
+            while at < tags.len() && tags[at] == Some(tag) {
+                at += 1;
+            }
+            let Some(link) = links.get(tag) else {
+                continue;
+            };
+            self.links.push(Link {
+                row,
+                columns: start + indent..at + indent,
+                url: link.url.clone(),
+            });
         }
     }
 }
@@ -534,9 +618,11 @@ fn unescape(text: &str) -> String {
 /// not nest: the markers inside a styled run are painted as written, except
 /// that escapes resolve to the character they show. A code span keeps its
 /// content literal, escapes included, and ends at the next backtick.
-fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> {
+fn inline(text: &str, base: Style, style: &MarkdownStyle) -> (Vec<Span<'static>>, Vec<InlineLink>) {
     let mut rendered = Vec::new();
+    let mut links = Vec::new();
     let mut plain = String::new();
+    let mut emitted = 0usize;
     let mut rest = text;
     while !rest.is_empty() {
         if let Some(character) = escaped(rest) {
@@ -550,9 +636,18 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
             && let Some(end) = captured[close + 2..].find(')')
         {
             if !plain.is_empty() {
-                rendered.push(Span::styled(std::mem::take(&mut plain), base));
+                let text = std::mem::take(&mut plain);
+                emitted += text.chars().count();
+                rendered.push(Span::styled(text, base));
             }
-            rendered.push(Span::styled(unescape(&captured[..close]), base));
+            let label = unescape(&captured[..close]);
+            let width = label.chars().count();
+            links.push(InlineLink {
+                columns: emitted..emitted + width,
+                url: captured[close + 2..close + 2 + end].to_owned(),
+            });
+            emitted += width;
+            rendered.push(Span::styled(label, base));
             rest = &captured[close + 2 + end + 1..];
             continue;
         }
@@ -577,7 +672,9 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
             continue;
         };
         if !plain.is_empty() {
-            rendered.push(Span::styled(std::mem::take(&mut plain), base));
+            let text = std::mem::take(&mut plain);
+            emitted += text.chars().count();
+            rendered.push(Span::styled(text, base));
         }
         let styled = match marker {
             "**" => style.strong,
@@ -591,13 +688,14 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
         } else {
             unescape(content)
         };
+        emitted += content.chars().count();
         rendered.push(Span::styled(content, base.patch(styled)));
         rest = &rest[end + marker.len()..];
     }
     if !plain.is_empty() {
         rendered.push(Span::styled(plain, base));
     }
-    rendered
+    (rendered, links)
 }
 
 #[cfg(test)]
@@ -672,6 +770,56 @@ mod tests {
         assert!(styled("b", Modifier::BOLD));
         assert!(styled("d", Modifier::ITALIC));
         assert!(styled("e", Modifier::DIM));
+    }
+
+    // A link keeps its label in the rows and reports the columns the label
+    // covers, so a click can open the destination the label stands for.
+    #[test]
+    fn a_link_reports_the_columns_its_label_was_painted_at() {
+        let style = MarkdownStyle::default();
+        let rendered = render("see [docs](https://example.com) now", 80, &style);
+        assert_eq!(rendered.lines[0].to_string(), "see docs now");
+        assert_eq!(rendered.link_at(0, 4), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 7), Some("https://example.com"));
+        assert_eq!(rendered.link_at(0, 3), None, "before the label");
+        assert_eq!(rendered.link_at(0, 8), None, "after the label");
+
+        // The label keeps its columns when the paragraph wraps around it, and
+        // a label that wraps reports each row it covers.
+        let wrapped = render("see [docs](https://example.com) now", 8, &style);
+        assert_eq!(
+            wrapped
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["see docs", "now"]
+        );
+        assert_eq!(wrapped.link_at(0, 4), Some("https://example.com"));
+        assert_eq!(wrapped.link_at(1, 0), None);
+
+        // A prefix the block adds moves the label's columns with it.
+        let quoted = render("> [docs](https://example.com)", 40, &style);
+        assert_eq!(quoted.lines[0].to_string(), "│ docs");
+        assert_eq!(quoted.link_at(0, 2), Some("https://example.com"));
+        assert_eq!(quoted.link_at(0, 1), None, "the quote bar");
+
+        let split = render("[aaaa bbbb](https://example.com)", 6, &style);
+        assert_eq!(
+            split.links,
+            [
+                Link {
+                    row: 0,
+                    columns: 0..4,
+                    url: "https://example.com".to_owned()
+                },
+                Link {
+                    row: 1,
+                    columns: 0..4,
+                    url: "https://example.com".to_owned()
+                }
+            ]
+        );
     }
 
     #[test]

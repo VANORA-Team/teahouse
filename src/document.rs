@@ -46,6 +46,8 @@ struct Block {
     /// For a markdown block, the source range every row came from, so a
     /// selection can be handed back as the Markdown the author wrote.
     map: Option<Arc<[markdown::SourceRow]>>,
+    /// For a markdown block, where each link label landed in its rows.
+    links: Arc<[markdown::Link]>,
 }
 
 impl Block {
@@ -58,6 +60,7 @@ impl Block {
             laid_out: None,
             used: 0,
             map: None,
+            links: Arc::from(Vec::new()),
         }
     }
 
@@ -121,6 +124,7 @@ impl Block {
             BlockKind::Markdown => {
                 let rendered = markdown::render(&self.source, width, &MarkdownStyle::default());
                 self.map = Some(Arc::from(rendered.rows));
+                self.links = Arc::from(rendered.links);
                 rendered.lines
             }
         };
@@ -217,6 +221,7 @@ impl Document {
             self.blocks[index].rows = Arc::from(Vec::new());
             self.blocks[index].laid_out = None;
             self.blocks[index].map = None;
+            self.blocks[index].links = Arc::from(Vec::new());
         }
     }
 
@@ -430,6 +435,35 @@ impl Document {
         }
         self.enforce_cache();
         parts.join("\n")
+    }
+
+    /// The destination of the link painted at `row`, `column`, when one is
+    /// there.
+    ///
+    /// The link comes from the block that owns the row, so a click lands on the
+    /// destination that block's own render recorded, wherever the document
+    /// scrolled to.
+    pub fn link_at(&mut self, row: usize, column: usize, width: u16) -> Option<String> {
+        self.begin_call();
+        let mut start = 0;
+        let mut found = None;
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+            let block = &self.blocks[index];
+            let end = start + block.rows.len();
+            if row < end {
+                let local = row - start;
+                found = block
+                    .links
+                    .iter()
+                    .find(|link| link.row == local && link.columns.contains(&column))
+                    .map(|link| link.url.clone());
+                break;
+            }
+            start = end;
+        }
+        self.enforce_cache();
+        found
     }
 
     /// The index of the first row the block at `index` starts on at `width`, or
@@ -777,5 +811,26 @@ mod tests {
         for row in 0..rows.len() {
             assert_eq!(document.source_of(row..row + 1, 6), "one two three");
         }
+    }
+
+    #[test]
+    fn a_link_keeps_its_columns_after_the_blocks_above_it() {
+        let mut document = Document::new();
+        document.push_text("above");
+        document.push_markdown("see [docs](https://example.com) now");
+        // Row 0 is the text block, so the link label starts at row 1, column 4.
+        assert_eq!(
+            document.link_at(1, 4, 40).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(document.link_at(1, 3, 40), None, "before the label");
+        assert_eq!(document.link_at(0, 4, 40), None, "the text block has none");
+
+        // The columns follow a width change, because the block re-renders.
+        assert_eq!(
+            document.link_at(1, 4, 9).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(document.link_at(2, 0, 9), None, "the wrapped row is text");
     }
 }

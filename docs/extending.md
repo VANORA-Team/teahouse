@@ -72,7 +72,9 @@ editor between two arrangements without losing its draft.
 
 `teahouse::markdown::render(source, width, &style)` returns the rows, the source
 range behind every row and whether a row is a wrapped continuation or verbatim
-code. `Rendered::source_of` turns a row range back into source.
+code. `Rendered::source_of` turns a row range back into source, and
+`Rendered::link_at` maps a row and column to the link destination painted there,
+which is what a click needs. `Document::link_at` does the same across blocks.
 
 A host that renders fences itself implements `FenceRenderer` and passes it to
 `render_with`; returning `None` falls back to the default. `MarkdownStyle`
