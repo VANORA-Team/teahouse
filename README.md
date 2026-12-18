@@ -189,6 +189,15 @@ in each row, in the same character units a copy uses, and `paint` marks those
 cells in a buffer for the window and offset a scrolled caller already tracks,
 clipping to the window's rectangle.
 
+```sh
+cargo run --locked --example selection
+```
+
+`selection` fills a document with lines, moves a caret with the arrows, extends
+a selection with Shift and the arrows, and copies it with `y`. The window shows
+that the highlight and the copy come from the same rows, and quitting prints the
+last copy after the terminal is restored.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
