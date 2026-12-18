@@ -170,7 +170,9 @@ rows, which is what a viewport needs to paint or scroll a single block again.
 `rows_from` returns one window of rows and stops laying out at its end, so a
 long document paints without touching the tail; `line_count` and `row_of_block`
 give the geometry a scrollbar or an anchor needs. A width change re-renders
-every block; nothing else does.
+every block; nothing else does. `with_cache_limit` bounds the rows kept between
+calls: the blocks a call lays out stay, and the least recently used ones go
+first.
 
 ## Bind a view to a value
 

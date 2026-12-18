@@ -40,6 +40,9 @@ struct Block {
     /// The revision and width `rows` was rendered from, or `None` before the
     /// first layout.
     laid_out: Option<(u64, u16)>,
+    /// The layout call that last filled `rows`, so the cache budget can keep
+    /// what the current call needs and evict the rest by age.
+    used: u64,
 }
 
 impl Block {
@@ -50,6 +53,7 @@ impl Block {
             revision: 0,
             rows: Arc::from(Vec::new()),
             laid_out: None,
+            used: 0,
         }
     }
 
@@ -88,15 +92,86 @@ impl Block {
 /// Only one width is cached per block: calling [`Self::rows`] at a different
 /// width renders every block again, including at a width the document used
 /// earlier.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Document {
     blocks: Vec<Block>,
+    /// The most rows the cache may hold between calls; `usize::MAX` by
+    /// default. A call keeps the blocks it laid out even when they alone
+    /// exceed it, so the window a caller asked for is always returned.
+    cache_limit: usize,
+    /// Counts layout calls; a block's `used` is the call that filled it.
+    call: u64,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            cache_limit: usize::MAX,
+            call: 0,
+        }
+    }
 }
 
 impl Document {
     /// An empty document.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bound the rows the cache keeps between calls.
+    ///
+    /// A limit smaller than the document evicts the least recently laid out
+    /// blocks once a call returns, while the blocks that call laid out stay, so
+    /// a window is always available even when it alone exceeds the limit. A
+    /// limit of zero keeps only the latest call's rows.
+    pub fn with_cache_limit(mut self, rows: usize) -> Self {
+        self.set_cache_limit(rows);
+        self
+    }
+
+    /// Change the cache budget, evicting what no longer fits.
+    pub fn set_cache_limit(&mut self, rows: usize) {
+        self.cache_limit = rows;
+        self.enforce_cache();
+    }
+
+    /// The rows currently held for blocks whose cache is filled.
+    pub fn cached_rows(&self) -> usize {
+        self.blocks.iter().map(|block| block.rows.len()).sum()
+    }
+
+    /// Lay one block out as part of the current call.
+    fn lay(&mut self, index: usize, width: u16) {
+        let block = &mut self.blocks[index];
+        block.layout(width);
+        block.used = self.call;
+    }
+
+    /// Evict the least recently laid out blocks until the cache fits, keeping
+    /// everything the current call touched.
+    fn enforce_cache(&mut self) {
+        let mut cached = self.cached_rows();
+        while cached > self.cache_limit {
+            let victim = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block.used != self.call && !block.rows.is_empty())
+                .min_by_key(|(_, block)| block.used)
+                .map(|(index, _)| index);
+            let Some(index) = victim else {
+                break;
+            };
+            cached -= self.blocks[index].rows.len();
+            self.blocks[index].rows = Arc::from(Vec::new());
+            self.blocks[index].laid_out = None;
+        }
+    }
+
+    /// Start a layout call, which protects the blocks it fills from eviction.
+    fn begin_call(&mut self) {
+        self.call = self.call.wrapping_add(1);
     }
 
     /// Appends a block of `kind` whose source is `source`.
@@ -150,15 +225,12 @@ impl Document {
     /// Only the blocks whose source or width changed since the last call render
     /// again; the rest contribute their cached rows.
     pub fn rows(&mut self, width: u16) -> Vec<Line<'static>> {
-        for block in &mut self.blocks {
-            block.layout(width);
+        self.begin_call();
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
         }
-        let mut rows = Vec::with_capacity(
-            self.blocks
-                .iter()
-                .map(|block| block.rows.len())
-                .sum::<usize>(),
-        );
+        self.enforce_cache();
+        let mut rows = Vec::with_capacity(self.cached_rows());
         for block in &self.blocks {
             rows.extend_from_slice(&block.rows);
         }
@@ -171,9 +243,13 @@ impl Document {
     /// An unchanged block hands back the same [`Arc`] on every call, so a caller
     /// can compare pointers to tell whether rows still describe the source.
     pub fn block_rows(&mut self, index: usize, width: u16) -> Option<&Arc<[Line<'static>]>> {
-        let block = self.blocks.get_mut(index)?;
-        block.layout(width);
-        Some(&block.rows)
+        if index >= self.blocks.len() {
+            return None;
+        }
+        self.begin_call();
+        self.lay(index, width);
+        self.enforce_cache();
+        self.blocks.get(index).map(|block| &block.rows)
     }
 
     /// The number of rows every block renders to at `width`.
@@ -182,13 +258,13 @@ impl Document {
     /// rendering again; the rest render here, the same work [`Self::rows`]
     /// would do.
     pub fn line_count(&mut self, width: u16) -> usize {
-        self.blocks
-            .iter_mut()
-            .map(|block| {
-                block.layout(width);
-                block.rows.len()
-            })
-            .sum()
+        self.begin_call();
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+        }
+        let count = self.cached_rows();
+        self.enforce_cache();
+        count
     }
 
     /// The rows in `start..start + count` of the document laid out at `width`,
@@ -201,13 +277,15 @@ impl Document {
     /// its height is what puts the window at `start`.
     pub fn rows_from(&mut self, start: usize, count: usize, width: u16) -> Vec<Line<'static>> {
         let mut rows = Vec::new();
+        self.begin_call();
         if count == 0 {
             return rows;
         }
         let end = start.saturating_add(count);
         let mut row = 0;
-        for block in &mut self.blocks {
-            block.layout(width);
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+            let block = &self.blocks[index];
             let block_end = row + block.rows.len();
             if block_end > start {
                 let first = start.saturating_sub(row);
@@ -219,6 +297,7 @@ impl Document {
                 break;
             }
         }
+        self.enforce_cache();
         rows
     }
 
@@ -231,11 +310,15 @@ impl Document {
         if index >= self.blocks.len() {
             return None;
         }
-        let mut row = 0;
-        for block in &mut self.blocks[..index] {
-            block.layout(width);
-            row += block.rows.len();
+        self.begin_call();
+        for before in 0..index {
+            self.lay(before, width);
         }
+        let row = self.blocks[..index]
+            .iter()
+            .map(|block| block.rows.len())
+            .sum();
+        self.enforce_cache();
         Some(row)
     }
 }
@@ -462,5 +545,52 @@ mod tests {
         let second = document.block_rows(1, 20).unwrap().clone();
         assert_eq!(document.row_of_block(1, 6), Some(2));
         assert!(Arc::ptr_eq(&second, document.block_rows(1, 20).unwrap()));
+    }
+
+    fn three_blocks() -> Document {
+        let mut document = Document::new();
+        document.push_text("a\nb");
+        document.push_text("c\nd");
+        document.push_text("e\nf");
+        document
+    }
+
+    // A budget smaller than the document drops the blocks the current call did
+    // not touch, oldest first.
+    #[test]
+    fn a_cache_limit_evicts_the_least_recently_laid_out_blocks() {
+        let mut document = three_blocks().with_cache_limit(4);
+        document.rows(20);
+        // The call that lays everything out keeps what it laid out.
+        assert_eq!(document.cached_rows(), 6);
+
+        document.rows_from(0, 2, 20);
+        assert_eq!(document.cached_rows(), 4, "the oldest block made room");
+    }
+
+    // Rows evicted under the budget render identically when they come back.
+    #[test]
+    fn an_evicted_block_lays_out_to_the_same_rows() {
+        let mut document = three_blocks().with_cache_limit(2);
+        let before = document.block_rows(1, 20).unwrap().clone();
+        document.rows_from(0, 2, 20);
+
+        let after = document.block_rows(1, 20).unwrap().clone();
+        assert!(!Arc::ptr_eq(&before, &after), "the rows were evicted");
+        assert_eq!(
+            before.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            after.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
+    }
+
+    // A budget of zero keeps only the block the latest call asked for.
+    #[test]
+    fn a_zero_budget_keeps_only_the_latest_block() {
+        let mut document = three_blocks().with_cache_limit(0);
+        assert_eq!(document.block_rows(0, 20).map(|rows| rows.len()), Some(2));
+        assert_eq!(document.cached_rows(), 2, "only that block's rows");
+
+        assert_eq!(document.block_rows(1, 20).map(|rows| rows.len()), Some(2));
+        assert_eq!(document.cached_rows(), 2, "the first block made room");
     }
 }
