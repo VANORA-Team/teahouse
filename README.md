@@ -88,6 +88,12 @@ receives the language, the source lines and the width. It returns its own rows
 for a language it handles and `None` to keep the block as written, which is
 where syntax highlighting, diagrams or a copy action belong.
 
+`markdown::render` returns the rows together with a `SourceRow` for each: the
+bytes of the source it came from, whether it continues a wrapped block, and
+whether it shows source as written. `Rendered::source_of` turns a range of rows
+back into the Markdown the author wrote, which is what copying a selection as
+source needs.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.

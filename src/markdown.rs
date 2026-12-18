@@ -14,6 +14,8 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use std::ops::Range;
+
 use crate::text::{visible_width, wrap_line};
 
 /// The styles a rendered document uses. Every field defaults to a modifier, so
@@ -83,12 +85,85 @@ pub fn lines_with(
     style: &MarkdownStyle,
     fences: &dyn FenceRenderer,
 ) -> Vec<Line<'static>> {
+    render_with(text, width, style, fences).lines
+}
+
+/// One rendered row and the bytes of the source text it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRow {
+    /// The source bytes this row shows. Rows a block wrapped into share the
+    /// block's range; a code row keeps the range of its own line.
+    pub source: Range<usize>,
+    /// Whether the row continues the row above instead of starting a block.
+    pub wrapped: bool,
+    /// Whether the row shows source as written, which copies without markup.
+    pub literal: bool,
+}
+
+/// A rendered document: the rows to paint and where each one came from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    pub rows: Vec<SourceRow>,
+}
+
+impl Rendered {
+    /// The source text of `rows`, which is what copying a rendered selection
+    /// as Markdown needs.
+    ///
+    /// Rows a block wrapped into share its range, so each block is copied once.
+    /// Blank rows contribute nothing.
+    pub fn source_of(&self, rows: Range<usize>, text: &str) -> String {
+        let mut copied = String::new();
+        for row in self.rows.get(rows).unwrap_or_default() {
+            if row.wrapped {
+                continue;
+            }
+            let part = text.get(row.source.clone()).unwrap_or_default();
+            if part.is_empty() {
+                continue;
+            }
+            if !copied.is_empty() {
+                copied.push('\n');
+            }
+            copied.push_str(part);
+        }
+        if !copied.is_empty() {
+            copied.push('\n');
+        }
+        copied
+    }
+}
+
+/// Render `text` into rows together with their source ranges.
+pub fn render(text: &str, width: u16, style: &MarkdownStyle) -> Rendered {
+    render_with(text, width, style, &Plain)
+}
+
+/// Render `text` with `fences`, keeping each row's source range.
+pub fn render_with(
+    text: &str,
+    width: u16,
+    style: &MarkdownStyle,
+    fences: &dyn FenceRenderer,
+) -> Rendered {
     let width = usize::from(width.max(1));
-    let mut rows = Vec::new();
-    let mut source = text.lines();
-    while let Some(line) = source.next() {
+    let mut rendered = Rendered::default();
+    let mut source = Vec::new();
+    let mut offset = 0;
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        source.push((offset, line));
+        offset += chunk.len();
+    }
+    let mut index = 0;
+    while index < source.len() {
+        let (start, line) = source[index];
+        index += 1;
+        let range = start..start + line.len();
         if line.trim().is_empty() {
-            rows.push(Line::default());
+            rendered.push(Line::default(), range, false, false);
             continue;
         }
         if let Some(fence) = opening_fence(line) {
@@ -98,24 +173,39 @@ pub fn lines_with(
                 .trim()
                 .to_owned();
             let mut block = Vec::new();
-            for code in source.by_ref() {
+            let mut block_end = range.end;
+            while index < source.len() {
+                let (code_start, code) = source[index];
+                index += 1;
                 if is_closing_fence(code, fence) {
                     break;
                 }
-                block.push(code);
+                block.push((code_start, code));
+                block_end = code_start + code.len();
             }
-            match fences.render(&language, &block, width) {
-                Some(rendered) => rows.extend(rendered),
-                None => rows.extend(
-                    block
-                        .into_iter()
-                        .map(|code| Line::styled(code.to_owned(), style.code)),
-                ),
+            let lines: Vec<&str> = block.iter().map(|(_, code)| *code).collect();
+            match fences.render(&language, &lines, width) {
+                Some(custom) => {
+                    for line in custom {
+                        rendered.push(line, range.start..block_end, false, true);
+                    }
+                }
+                None => {
+                    for (code_start, code) in block {
+                        let range = code_start..code_start + code.len();
+                        rendered.push(
+                            Line::styled(code.to_owned(), style.code),
+                            range,
+                            false,
+                            true,
+                        );
+                    }
+                }
             }
             continue;
         }
         if let Some(content) = heading(line) {
-            push_block(&mut rows, "", content, width, style.heading, style);
+            rendered.block("", content, width, style.heading, style, range);
             continue;
         }
         if let Some(item) = list_item(line) {
@@ -124,16 +214,16 @@ pub fn lines_with(
             } else {
                 format!("{}{} ", item.marker, item.separator)
             };
-            push_block(&mut rows, &marker, item.content, width, style.text, style);
+            rendered.block(&marker, item.content, width, style.text, style, range);
             continue;
         }
         if let Some(content) = line.trim_start().strip_prefix("> ") {
-            push_block(&mut rows, "│ ", content, width, style.quote, style);
+            rendered.block("│ ", content, width, style.quote, style, range);
             continue;
         }
-        push_block(&mut rows, "", line, width, style.text, style);
+        rendered.block("", line, width, style.text, style, range);
     }
-    rows
+    rendered
 }
 
 /// A fenced block's marker: its character and how many of them opened it.
@@ -200,27 +290,41 @@ fn list_item(line: &str) -> Option<ListItem<'_>> {
 
 /// Render one block under `prefix`, wrapping its text to the columns the
 /// prefix leaves and indenting the rows the item continues on.
-fn push_block(
-    rows: &mut Vec<Line<'static>>,
-    prefix: &str,
-    content: &str,
-    width: usize,
-    base: Style,
-    style: &MarkdownStyle,
-) {
-    let indent = visible_width(prefix);
-    let spans = inline(content, base, style);
-    let wrapped = wrap_line(&Line::from(spans), width.saturating_sub(indent).max(1));
-    for (index, mut row) in wrapped.into_iter().enumerate() {
-        if index == 0 {
-            if !prefix.is_empty() {
-                row.spans
-                    .insert(0, Span::styled(prefix.to_owned(), style.marker));
+impl Rendered {
+    fn push(&mut self, line: Line<'static>, source: Range<usize>, wrapped: bool, literal: bool) {
+        self.lines.push(line);
+        self.rows.push(SourceRow {
+            source,
+            wrapped,
+            literal,
+        });
+    }
+
+    /// Render one block under `prefix`, wrapping its text to the columns the
+    /// prefix leaves and indenting the rows the item continues on.
+    fn block(
+        &mut self,
+        prefix: &str,
+        content: &str,
+        width: usize,
+        base: Style,
+        style: &MarkdownStyle,
+        source: Range<usize>,
+    ) {
+        let indent = visible_width(prefix);
+        let spans = inline(content, base, style);
+        let wrapped = wrap_line(&Line::from(spans), width.saturating_sub(indent).max(1));
+        for (index, mut row) in wrapped.into_iter().enumerate() {
+            if index == 0 {
+                if !prefix.is_empty() {
+                    row.spans
+                        .insert(0, Span::styled(prefix.to_owned(), style.marker));
+                }
+            } else if indent > 0 {
+                row.spans.insert(0, Span::raw(" ".repeat(indent)));
             }
-        } else if indent > 0 {
-            row.spans.insert(0, Span::raw(" ".repeat(indent)));
+            self.push(row, source.clone(), index > 0, false);
         }
-        rows.push(row);
     }
 }
 
@@ -357,5 +461,31 @@ mod tests {
         let rendered = lines_with(source, 20, &MarkdownStyle::default(), &Custom);
         let rows: Vec<String> = rendered.iter().map(|line| line.to_string()).collect();
         assert_eq!(rows, ["ABC", "", "20", "", "let x = 1;"]);
+    }
+
+    #[test]
+    fn each_row_records_the_source_it_came_from() {
+        let source = "# Title\n\n- alpha beta gamma\n\n```rs\nlet x = 1;\n```\n";
+        let rendered = render(source, 10, &MarkdownStyle::default());
+        let rows: Vec<(&str, bool, bool)> = rendered
+            .rows
+            .iter()
+            .map(|row| (&source[row.source.clone()], row.wrapped, row.literal))
+            .collect();
+        let item = "- alpha beta gamma";
+        assert_eq!(
+            rows,
+            [
+                ("# Title", false, false),
+                ("", false, false),
+                (item, false, false),
+                (item, true, false),
+                (item, true, false),
+                ("", false, false),
+                ("let x = 1;", false, true),
+            ]
+        );
+        // A block wrapped into three rows copies once, in its own source bytes.
+        assert_eq!(rendered.source_of(2..5, source), "- alpha beta gamma\n");
     }
 }
