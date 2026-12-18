@@ -192,8 +192,9 @@ let status = Widget::reactive(move || {
   Ctrl+Enter submits when the terminal distinguishes it from Enter. Hosts can
   also read `Editor::text()` directly. The selection is a UTF-8 byte range.
   A view that paints its own rows keeps the draft in an `Editor` and drives it
-  with `insert`, `delete_backward`, `delete_forward`, `undo`, `redo`,
-  `select_all` and `set_caret`, then draws from `text`, `caret` and
+  with `insert`, `delete_backward`, `delete_forward`, `move_word_left`,
+  `move_word_right`, `delete_word_backward`, `delete_word_forward`, `undo`,
+  `redo`, `select_all` and `set_caret`, then draws from `text`, `caret` and
   `selection`.
 - `Completion::new(items)` lists candidates for an input. Enter and Tab submit
   the selected one as `PanelEvent::Submitted`, the arrows and page keys move the
@@ -202,7 +203,10 @@ let status = Widget::reactive(move || {
 - `VirtualList::new(len, source)` requests `VirtualItem`s by index and width.
   Supply a line per display row. The list retains the top index and line as
   its scroll anchor. Call `set_len` for tail changes, `invalidate_item` after
-  editing an item, and `invalidate` after reordering the source.
+  editing an item, and `invalidate` after reordering the source. A list whose
+  ids must survive reordering or a longer history takes an index resolver with
+  `with_index`; `select_id` then selects and reveals an item without measuring
+  the rows before it, and `scroll_to_id` moves the anchor alone.
 - `OverlayStack::new(base)` keeps each panel's focus separate. `Modal` blocks
   input to lower layers. `Popover` accepts keyboard input and allows clicks
   outside its bounds to pass through. `Tooltip` and `Toast` are passive.
