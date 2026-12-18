@@ -573,6 +573,32 @@ fn a_scrolled_control_maps_screen_rows_to_its_content() {
     );
 }
 
+// Fixed children leave space over, and justify decides where it goes.
+#[test]
+fn justify_distributes_the_space_fixed_children_leave() {
+    for (justify, columns) in [
+        (Justify::Start, [0, 1, 2]),
+        (Justify::Center, [3, 4, 5]),
+        (Justify::End, [7, 8, 9]),
+        (Justify::SpaceBetween, [0, 4, 8]),
+        (Justify::SpaceAround, [1, 4, 7]),
+    ] {
+        let mut panel = Panel::new(
+            Widget::row(vec![
+                Widget::text("a").length(1),
+                Widget::text("b").length(1),
+                Widget::text("c").length(1),
+            ])
+            .justify(justify),
+        );
+        let screen = paint(&mut panel, 10, 1);
+        let buffer = screen.backend().buffer();
+        for (symbol, column) in ["a", "b", "c"].into_iter().zip(columns) {
+            assert_eq!(buffer[(column, 0)].symbol(), symbol, "{justify:?}");
+        }
+    }
+}
+
 // A row places each child in the rows that child needs; stretching is the
 // default and keeps the height the row was given.
 #[test]

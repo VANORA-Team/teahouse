@@ -189,6 +189,9 @@ let status = Widget::reactive(move || {
   document.min_width(12)]).gap(1)` keeps the sidebar at most 18 columns wide.
   `align` keeps each child of a row at its own height and places it at the top,
   middle or bottom; the default stretches every child to the row's height.
+  `justify` spreads the space fixed children leave over: `Center`, `End`,
+  `SpaceBetween` and `SpaceAround` offset or separate them, and `Start` keeps
+  them together at the beginning.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
   cycle through visible controls. The focused control handles editing and
   navigation. The panel emits change, selection, submit, and cancel events.

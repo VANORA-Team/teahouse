@@ -175,6 +175,21 @@ pub enum Align {
     End,
 }
 
+/// Main-axis distribution of the space a container's children leave unused.
+///
+/// Children that grow share the row first, so this only moves what fixed
+/// children leave over. [`Justify::SpaceBetween`] and [`Justify::SpaceAround`]
+/// add space between children and keep the outermost ones at the edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Interactive {
     Input,

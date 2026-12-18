@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use ratatui::widgets::Padding;
 
-use super::{Align, Bounds, ComponentState, Direction, Kind, Size, Widget, as_offset, reveal_row};
+use super::{
+    Align, Bounds, ComponentState, Direction, Justify, Kind, Size, Widget, as_offset, reveal_row,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
@@ -28,6 +30,7 @@ pub(super) struct Spacing {
     gap: u16,
     padding: Padding,
     cross: Align,
+    main: Justify,
     cache: Mutex<Option<CachedLayout>>,
 }
 
@@ -60,6 +63,14 @@ impl Widget {
     pub fn gap(mut self, cells: u16) -> Self {
         if let Kind::Container { spacing, .. } = &mut self.kind {
             spacing.gap = cells;
+        }
+        self
+    }
+
+    /// Distribute the space fixed children leave over along the container axis.
+    pub fn justify(mut self, justify: Justify) -> Self {
+        if let Kind::Container { spacing, .. } = &mut self.kind {
+            spacing.main = justify;
         }
         self
     }
@@ -282,7 +293,22 @@ impl Spacing {
         let gap = layout.gap;
         drop(cache);
         let cross = self.cross;
-        let mut used = 0;
+        // Whatever fixed children leave over is spread by `main`: a share in
+        // front, or an extra slice between each pair.
+        let leftover = capacity
+            .saturating_sub(lengths.iter().sum::<usize>() + gap * lengths.len().saturating_sub(1));
+        let (start, extra) = match self.main {
+            Justify::Start => (0, 0),
+            Justify::Center => (leftover / 2, 0),
+            Justify::End => (leftover, 0),
+            Justify::SpaceBetween if lengths.len() > 1 => (0, leftover / (lengths.len() - 1)),
+            Justify::SpaceBetween => (0, 0),
+            Justify::SpaceAround => (
+                leftover / lengths.len().max(1) / 2,
+                leftover / lengths.len().max(1),
+            ),
+        };
+        let mut used = start;
         (0..lengths.len()).map(move |index| {
             let length = lengths[index].min(capacity - used);
             let child = match direction {
@@ -316,7 +342,10 @@ impl Spacing {
                     ..bounds
                 },
             };
-            used = (used + length).saturating_add(gap).min(capacity);
+            used = (used + length)
+                .saturating_add(gap)
+                .saturating_add(extra)
+                .min(capacity);
             child
         })
     }

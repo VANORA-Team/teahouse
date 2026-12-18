@@ -20,7 +20,7 @@ pub use frame::FrameClock;
 pub use overlay::{Overlay, OverlayId, OverlayStack};
 pub use panel::{
     Align, Component, ComponentAddress, ComponentContext, ComponentResult, ComponentWake, Dispatch,
-    ListItem, ListSelection, Memo, Panel, PanelEvent, Signal, Widget,
+    Justify, ListItem, ListSelection, Memo, Panel, PanelEvent, Signal, Widget,
 };
 pub use ratatui;
 pub use terminal_io::{
