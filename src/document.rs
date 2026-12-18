@@ -6,6 +6,9 @@
 //! [`Arc`] of rows, so a caller can paint a frame without building rows it
 //! already has. A width change lays every block out again, because a block's
 //! wrapping depends on the width.
+//!
+//! A viewport can ask for only the rows it shows with [`Document::rows_from`],
+//! which leaves the blocks that begin after the window on their cached rows.
 
 use std::sync::Arc;
 
@@ -172,6 +175,69 @@ impl Document {
         block.layout(width);
         Some(&block.rows)
     }
+
+    /// The number of rows every block renders to at `width`.
+    ///
+    /// A block whose cached rows already match `width` is counted without
+    /// rendering again; the rest render here, the same work [`Self::rows`]
+    /// would do.
+    pub fn line_count(&mut self, width: u16) -> usize {
+        self.blocks
+            .iter_mut()
+            .map(|block| {
+                block.layout(width);
+                block.rows.len()
+            })
+            .sum()
+    }
+
+    /// The rows in `start..start + count` of the document laid out at `width`,
+    /// in document order. The result is shorter than `count` when the window
+    /// runs past the last row, and empty when `start` is at or past it.
+    ///
+    /// The window renders only the blocks it reaches: a block that begins at
+    /// or after its last row keeps the rows it already had. A block before the
+    /// window still renders when its rows are not cached at `width`, because
+    /// its height is what puts the window at `start`.
+    pub fn rows_from(&mut self, start: usize, count: usize, width: u16) -> Vec<Line<'static>> {
+        let mut rows = Vec::new();
+        if count == 0 {
+            return rows;
+        }
+        let end = start.saturating_add(count);
+        let mut row = 0;
+        for block in &mut self.blocks {
+            block.layout(width);
+            let block_end = row + block.rows.len();
+            if block_end > start {
+                let first = start.saturating_sub(row);
+                let last = block.rows.len().min(end - row);
+                rows.extend_from_slice(&block.rows[first..last]);
+            }
+            row = block_end;
+            if row >= end {
+                break;
+            }
+        }
+        rows
+    }
+
+    /// The index of the first row the block at `index` starts on at `width`, or
+    /// `None` when `index` is past the last block.
+    ///
+    /// Only the blocks before `index` are laid out to find the offset, so this
+    /// block and the ones after it keep their cached rows.
+    pub fn row_of_block(&mut self, index: usize, width: u16) -> Option<usize> {
+        if index >= self.blocks.len() {
+            return None;
+        }
+        let mut row = 0;
+        for block in &mut self.blocks[..index] {
+            block.layout(width);
+            row += block.rows.len();
+        }
+        Some(row)
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +247,14 @@ mod tests {
     fn text_rows(document: &mut Document, width: u16) -> Vec<String> {
         document
             .rows(width)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn window_rows(document: &mut Document, start: usize, count: usize, width: u16) -> Vec<String> {
+        document
+            .rows_from(start, count, width)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -285,5 +359,108 @@ mod tests {
         assert!(document.rows(10).is_empty());
         document.push_text("three");
         assert_eq!(text_rows(&mut document, 10), ["three"]);
+    }
+
+    #[test]
+    fn line_count_counts_the_rows_every_block_renders_to() {
+        let mut document = Document::new();
+        document
+            .push_text("alpha beta")
+            .push_markdown("# Title\n\nbody")
+            .push_text("delta");
+        assert_eq!(document.line_count(6), 6);
+        assert_eq!(text_rows(&mut document, 6).len(), 6);
+        // Only one width stays cached, so the count follows the new wrapping.
+        assert_eq!(document.line_count(20), 5);
+    }
+
+    #[test]
+    fn rows_from_at_the_start_returns_the_first_rows() {
+        let mut document = Document::new();
+        document
+            .push_text("alpha beta\nsecond")
+            .push_markdown("# Title\n\nbody")
+            .push_text("delta");
+        let all = text_rows(&mut document.clone(), 20);
+        assert_eq!(all, ["alpha beta", "second", "Title", "", "body", "delta"]);
+        for count in 0..=all.len() {
+            assert_eq!(
+                window_rows(&mut document, 0, count, 20).as_slice(),
+                &all[..count]
+            );
+        }
+    }
+
+    #[test]
+    fn rows_from_a_window_inside_a_block_returns_that_slice() {
+        let mut document = Document::new();
+        document.push_text("alpha beta gamma").push_text("delta");
+        let all = text_rows(&mut document.clone(), 7);
+        assert_eq!(all, ["alpha", "beta", "gamma", "delta"]);
+        assert_eq!(window_rows(&mut document, 1, 5, 7).as_slice(), &all[1..]);
+        assert_eq!(window_rows(&mut document, 1, 2, 7).as_slice(), &all[1..3]);
+        assert_eq!(window_rows(&mut document, 2, 1, 7).as_slice(), &all[2..3]);
+    }
+
+    #[test]
+    fn a_window_past_the_end_is_empty_and_keeps_the_cached_rows() {
+        let mut document = Document::new();
+        document
+            .push_text("one")
+            .push_markdown("# two")
+            .push_text("three");
+        let all = text_rows(&mut document, 20);
+        let cached: Vec<_> = (0..document.len())
+            .map(|index| document.block_rows(index, 20).unwrap().clone())
+            .collect();
+        assert!(window_rows(&mut document, all.len() + 2, 4, 20).is_empty());
+        assert!(window_rows(&mut document, all.len(), 1, 20).is_empty());
+        for (index, cached) in cached.iter().enumerate() {
+            assert!(Arc::ptr_eq(cached, document.block_rows(index, 20).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_window_leaves_the_blocks_that_begin_after_it_alone() {
+        let mut document = Document::new();
+        document
+            .push_text("alpha beta")
+            .push_text("second")
+            .push_markdown("# third");
+        let wide: Vec<_> = (0..document.len())
+            .map(|index| document.block_rows(index, 20).unwrap().clone())
+            .collect();
+        // The window covers only the second row of the first block.
+        assert_eq!(window_rows(&mut document, 1, 1, 6), ["beta"]);
+        // The block the window covers renders at the new width...
+        assert!(!Arc::ptr_eq(&wide[0], document.block_rows(0, 6).unwrap()));
+        // ...while the blocks that begin at or after its end keep their rows.
+        assert!(Arc::ptr_eq(&wide[1], document.block_rows(1, 20).unwrap()));
+        assert!(Arc::ptr_eq(&wide[2], document.block_rows(2, 20).unwrap()));
+    }
+
+    #[test]
+    fn row_of_block_matches_where_each_block_begins_in_the_rows() {
+        let mut document = Document::new();
+        document
+            .push_text("alpha beta")
+            .push_markdown("# Title\n\nbody")
+            .push_text("delta");
+        let all = text_rows(&mut document.clone(), 6);
+        assert_eq!(all, ["alpha", "beta", "Title", "", "body", "delta"]);
+        for (index, expected) in [(0, 0), (1, 2), (2, 5)] {
+            let row = document.row_of_block(index, 6).unwrap();
+            assert_eq!(row, expected);
+            assert_eq!(
+                all[row],
+                document.block_rows(index, 6).unwrap()[0].to_string()
+            );
+        }
+        assert_eq!(document.row_of_block(3, 6), None);
+
+        // Finding an offset renders only the blocks before it.
+        let second = document.block_rows(1, 20).unwrap().clone();
+        assert_eq!(document.row_of_block(1, 6), Some(2));
+        assert!(Arc::ptr_eq(&second, document.block_rows(1, 20).unwrap()));
     }
 }
