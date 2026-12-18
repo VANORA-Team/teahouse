@@ -52,7 +52,8 @@ cargo run --locked --example notebook
 
 Use End to jump to the last of a million generated entries. Tab switches
 between the list and a multiline scratch editor. Enter inserts a line break,
-Shift+arrows select text, and Ctrl+Z and Ctrl+Y undo and redo edits. F1 opens
+Shift+arrows select text, Ctrl+arrows move by word, Ctrl+Backspace and
+Ctrl+Delete remove one, and Ctrl+Z and Ctrl+Y undo and redo edits. F1 opens
 help. Esc dismisses help or exits. The draft stays in memory only.
 
 ## Compose panes
