@@ -156,6 +156,15 @@ document.push_text("A paragraph that wraps at the width it is given.");
 let rows = document.rows(40);
 ```
 
+```sh
+cargo run --locked --example document
+```
+
+`document` appends a block every few hundred milliseconds from a worker and
+paints only the window the reader sees, so the tail never costs a layout. Page
+Up and Page Down move the window and reaching the bottom follows the newest
+block again; the status row reports the block count and the offset. Esc quits.
+
 `replace` swaps a block's source and `block_rows` hands back one block's cached
 rows, which is what a viewport needs to paint or scroll a single block again.
 `rows_from` returns one window of rows and stops laying out at its end, so a
