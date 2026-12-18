@@ -406,6 +406,33 @@ impl Document {
         found
     }
 
+    /// The first row at or after `row` that contains `needle`, wrapping to the
+    /// top when the search reaches the end.
+    ///
+    /// This is what a search prompt advances through; each step lays the
+    /// document out, so a caller that steps repeatedly pays for the search
+    /// each time.
+    pub fn find_from(&mut self, needle: &str, row: usize, width: u16) -> Option<usize> {
+        let found = self.find(needle, width);
+        found
+            .iter()
+            .copied()
+            .find(|match_row| *match_row >= row)
+            .or_else(|| found.first().copied())
+    }
+
+    /// The last row before `row` that contains `needle`, wrapping to the
+    /// bottom when the search reaches the top.
+    pub fn find_before(&mut self, needle: &str, row: usize, width: u16) -> Option<usize> {
+        let found = self.find(needle, width);
+        found
+            .iter()
+            .copied()
+            .rev()
+            .find(|match_row| *match_row < row)
+            .or_else(|| found.last().copied())
+    }
+
     /// The source behind rows `rows` laid out at `width`.
     ///
     /// A markdown block answers with the Markdown the author wrote, which is
@@ -895,5 +922,32 @@ mod tests {
             document.link_at_screen(6, 1, window, 1, 40).as_deref(),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn search_steps_forward_and_backward_through_the_matches() {
+        let mut document = Document::new();
+        document.push_text("alpha\nbeta\nalpha again\ngamma\nalpha last");
+        // Matches sit on rows 0, 2 and 4.
+        assert_eq!(document.find_from("alpha", 0, 40), Some(0));
+        assert_eq!(document.find_from("alpha", 1, 40), Some(2));
+        assert_eq!(document.find_from("alpha", 3, 40), Some(4));
+        assert_eq!(document.find_from("alpha", 4, 40), Some(4));
+        assert_eq!(
+            document.find_from("alpha", 5, 40),
+            Some(0),
+            "wraps to the top"
+        );
+
+        assert_eq!(document.find_before("alpha", 4, 40), Some(2));
+        assert_eq!(document.find_before("alpha", 2, 40), Some(0));
+        assert_eq!(
+            document.find_before("alpha", 0, 40),
+            Some(4),
+            "wraps to the bottom"
+        );
+
+        assert_eq!(document.find_from("missing", 0, 40), None);
+        assert_eq!(document.find_before("missing", 0, 40), None);
     }
 }

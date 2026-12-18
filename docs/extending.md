@@ -92,8 +92,10 @@ reads a painted row back, `find` reports matching rows and `source_of` returns
 the source behind a row range.
 
 `Selection` names two points in those rows. `text` copies between them through
-`row_text`, `spans` reports the columns it covers, and `paint` marks them in a
-buffer for the window and offset the viewport already tracks. A selection names
+`row_text`, `source` copies the same rows as Markdown, `spans` reports the
+columns it covers, and `paint` marks them in a buffer for the window and offset
+the viewport already tracks. `link_at_screen` turns a click in that window into
+the destination painted there. A selection names
 rows rather than a window, so scrolling and re-laying out do not move it.
 `examples/document.rs` and `examples/selection.rs` cover the two halves.
 

@@ -90,6 +90,18 @@ impl Selection {
         lines.join("\n")
     }
 
+    /// The source behind the rows the selection touches.
+    ///
+    /// This is the "copy as Markdown" counterpart to [`Selection::text`]: the
+    /// rows are handed to [`Document::source_of`], so a Markdown row answers
+    /// with the source it was rendered from, markers and all, and a text row
+    /// with the line it wraps. The rows are named whole by the range, which
+    /// means a selection over part of a wrapped paragraph copies that
+    /// paragraph once.
+    pub fn source(&self, document: &mut Document, width: u16) -> String {
+        document.source_of(self.rows(), width)
+    }
+
     /// The columns the selection highlights, one entry per row it touches.
     ///
     /// The columns count characters of the row's plain text, the same unit
@@ -291,6 +303,20 @@ mod tests {
             scrolled[(5, 1)].style().fg,
             Some(Color::Red),
             "row 1 stops at its cursor column"
+        );
+    }
+
+    #[test]
+    fn a_selection_copies_the_source_as_well_as_the_text() {
+        let mut document = Document::new();
+        document.push_markdown("**bold** text and [a link](https://example.com)");
+        let mut selection = Selection::new(0, 0);
+        selection.extend(0, 4);
+        assert_eq!(selection.text(&mut document, 40), "bold");
+        assert_eq!(
+            selection.source(&mut document, 40),
+            "**bold** text and [a link](https://example.com)",
+            "the row answers with its own source"
         );
     }
 }

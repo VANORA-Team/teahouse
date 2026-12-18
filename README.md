@@ -177,7 +177,9 @@ every block; nothing else does. `with_cache_limit` bounds the rows kept between
 calls: the blocks a call lays out stay, and the least recently used ones go
 first. `row_text` reads one painted row back as plain text, which is what a copy
 or a diagnostic shows, and `find` returns the rows that contain a needle without
-case, paying for the whole document because search reads every row. `link_at`
+case, paying for the whole document because search reads every row;
+`find_from` and `find_before` step through those matches and wrap at the ends.
+`link_at`
 finds the link destination painted under a row and column, whichever block owns
 that row, and `link_at_screen` does the same for a click in a scrolled window.
 `source_of`
@@ -189,8 +191,9 @@ paste back.
 dragged, and `text` copies it through `row_text`: the first row runs from the
 anchor column, the rows between come whole, the last stops at the cursor, a
 column past a short line clamps, and the same range drawn backwards copies the
-same text. Because a selection names rows rather than the window that showed
-them, it survives scrolling and re-layout. `spans` gives the columns it covers
+same text. `source` copies the same rows as Markdown instead, markers intact.
+Because a selection names rows rather than the window that showed them, it
+survives scrolling and re-layout. `spans` gives the columns it covers
 in each row, in the same character units a copy uses, and `paint` marks those
 cells in a buffer for the window and offset a scrolled caller already tracks,
 clipping to the window's rectangle.
