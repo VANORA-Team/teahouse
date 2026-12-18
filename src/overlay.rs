@@ -20,7 +20,7 @@ use std::{future::poll_fn, task::Poll};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::{Frame, layout::Rect, widgets::Clear};
 
-use crate::{Dispatch, Panel};
+use crate::{Dispatch, Panel, PanelEvent};
 
 /// Placement and input policy. Anchors use absolute terminal coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +203,14 @@ impl OverlayStack {
                     && key.modifiers.is_empty()
                     && let Some(index) = self.active_index()
                 {
+                    // A control that consumes Escape keeps its layer open. The
+                    // panel's own cancel still dismisses it as before.
+                    let handled = self.active_mut().route(event);
+                    if handled != Dispatch::Ignored
+                        && !matches!(handled, Dispatch::Event(PanelEvent::Cancel))
+                    {
+                        return handled;
+                    }
                     self.remove(self.layers[index].id);
                     return Dispatch::Handled;
                 }
@@ -358,6 +366,58 @@ mod tests {
         assert_eq!(
             stack.route(&key(KeyCode::Esc)),
             Dispatch::Event(PanelEvent::Cancel)
+        );
+    }
+
+    // A control that consumes Escape keeps its layer open. Once it lets go,
+    // the layer closes exactly as an ordinary panel does.
+    #[test]
+    fn a_control_that_consumes_escape_keeps_its_layer() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use crate::{Component, ComponentContext};
+
+        struct Picker(Arc<AtomicBool>);
+
+        impl Component for Picker {
+            fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+
+            fn event(&mut self, event: &Event, _: &ComponentContext<'_>) -> Dispatch {
+                match event {
+                    Event::Key(key)
+                        if key.code == KeyCode::Esc && self.0.load(Ordering::Acquire) =>
+                    {
+                        Dispatch::Handled
+                    }
+                    _ => Dispatch::Ignored,
+                }
+            }
+        }
+
+        let holds = Arc::new(AtomicBool::new(true));
+        let mut stack = OverlayStack::new(Panel::new(Widget::input("draft", "")));
+        let layer = stack.push(
+            Panel::new(Widget::component("picker", Picker(Arc::clone(&holds)))),
+            Overlay::Modal,
+            10,
+            3,
+        );
+        draw(&mut stack, Rect::new(0, 0, 20, 8));
+
+        assert_eq!(stack.route(&key(KeyCode::Esc)), Dispatch::Handled);
+        assert!(
+            stack.bounds(layer).is_some(),
+            "the control keeps its layer open"
+        );
+
+        holds.store(false, Ordering::Release);
+        assert_eq!(stack.route(&key(KeyCode::Esc)), Dispatch::Handled);
+        assert!(
+            stack.bounds(layer).is_none(),
+            "an unhandled Escape still closes the layer"
         );
     }
 

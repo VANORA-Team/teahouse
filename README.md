@@ -55,6 +55,16 @@ between the list and a multiline scratch editor. Enter inserts a line break,
 Shift+arrows select text, and Ctrl+Z and Ctrl+Y undo and redo edits. F1 opens
 help. Esc dismisses help or exits. The draft stays in memory only.
 
+## Compose panes
+
+```sh
+cargo run --locked --example panes
+```
+
+`panes` puts an editor and a preview side by side. Ctrl+L stacks them and keeps
+the draft and its caret. The application paints the preview itself through
+`Widget::surface`, so the same tree can show any Ratatui widget. Esc quits.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
@@ -109,6 +119,9 @@ let status = Widget::reactive(move || {
   `ComponentWake` that workers can use to request a frame. `unmounted` runs
   when the control leaves the panel, changes type or the panel is dropped.
   `Panel::component` and `component_mut` provide typed access to the instance.
+  A viewport that scrolls a taller control passes the rows it hides as
+  `ComponentContext::content_offset`, and `content_row` maps a screen row to
+  the control's own row.
 - `Editor::new(text)` takes the initial draft. It wraps by grapheme, accepts
   multiline pastes as one edit and reports changes through `PanelEvent`.
   Ctrl+Enter submits when the terminal distinguishes it from Enter. Hosts can
@@ -164,7 +177,9 @@ let status = Widget::reactive(move || {
   `Widget::length` for fixed dimensions on the container axis. `Widget::grow`
   sets a relative share of the remaining space. For example, two siblings with
   weights 2 and 1 divide nine free columns into six and three. A vertical scroll
-  region measures its content at natural height.
+  region measures its content at natural height. A widget whose height depends
+  on the width it is given reports it with `Widget::rows_for`, or a mounted
+  control implements `Component::measure`.
 - Use `min_width` and `max_width` in a row or `min_height` and `max_height`
   in a column. A container reserves fixed sizes and minima, reduces its `gap`
   if necessary, then shares the remaining space by weight. A capped pane returns
@@ -172,6 +187,8 @@ let status = Widget::reactive(move || {
   children are clipped in order. `padding` takes a Ratatui `Padding` and insets
   a container's children. For example, `Widget::row(vec![sidebar.max_width(18),
   document.min_width(12)]).gap(1)` keeps the sidebar at most 18 columns wide.
+  `align` keeps each child of a row at its own height and places it at the top,
+  middle or bottom; the default stretches every child to the row's height.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
   cycle through visible controls. The focused control handles editing and
   navigation. The panel emits change, selection, submit, and cancel events.

@@ -438,6 +438,7 @@ mod tests {
         ComponentContext {
             id: "draft",
             area: Rect::new(2, 1, 4, 2),
+            content_offset: 0,
             focused: true,
             style: Style::default(),
             highlight: Style::default().bg(Color::Blue),

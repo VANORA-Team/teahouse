@@ -4,12 +4,12 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use crossterm::event::{
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
     Frame,
@@ -103,7 +103,9 @@ pub struct Widget {
     style: Style,
     highlight: Option<Style>,
     role: Role,
-    measured: std::sync::OnceLock<usize>,
+    /// The rows this widget last reported for a width; zero until it is measured.
+    reported_rows: AtomicUsize,
+    rows_for: Option<Arc<dyn Fn(u16) -> u16 + Send + Sync>>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +160,21 @@ enum Direction {
     Vertical,
 }
 
+/// Cross-axis placement of a container's children.
+///
+/// A row places its children vertically: [`Align::Stretch`] keeps the default
+/// full height, and the other values shrink each child to the rows it needs
+/// and place it at the top, middle or bottom. A column keeps stretching its
+/// children until widths can be measured from content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Interactive {
     Input,
@@ -176,7 +193,8 @@ impl Widget {
             style: Style::default(),
             highlight: None,
             role: Role::Inherit,
-            measured: Default::default(),
+            reported_rows: AtomicUsize::new(0),
+            rows_for: None,
         }
     }
 
@@ -255,6 +273,18 @@ impl Widget {
         self
     }
 
+    /// Report the rows this widget needs at the width it is given.
+    ///
+    /// A scroll region measures its content before laying it out, so a widget
+    /// that wraps its own text reserves the rows it will paint. The callback
+    /// receives the content width and runs whenever the region lays its
+    /// content out: it may read the current content, and must stay cheap and
+    /// free of side effects.
+    pub fn rows_for(mut self, rows: impl Fn(u16) -> u16 + Send + Sync + 'static) -> Self {
+        self.rows_for = Some(Arc::new(rows));
+        self
+    }
+
     /// Inherit semantic styles from the active panel theme.
     pub fn role(mut self, role: Role) -> Self {
         self.role = role;
@@ -285,6 +315,30 @@ impl Widget {
             Kind::List { id, .. } => Some((id, Interactive::List)),
             Kind::Scroll { id, .. } => Some((id, Interactive::Scroll)),
             _ => None,
+        }
+    }
+
+    /// Recompute the rows this subtree needs at `width`.
+    ///
+    /// Each child of a vertical container sees the same width. A row reports
+    /// its tallest child, so its children are measured at the row's own width
+    /// and the share each one ends up with is left to layout.
+    fn measure_rows(&self, width: u16, components: &mut HashMap<String, ComponentState>) {
+        if let Some(rows) = &self.rows_for {
+            let rows = usize::from(rows(width)).max(1);
+            self.reported_rows.store(rows, Ordering::Release);
+        }
+        if let Kind::Custom { id, .. } = &self.kind
+            && let Some(rows) = components
+                .get_mut(id)
+                .and_then(|state| state.custom.as_mut())
+                .and_then(|mounted| mounted.measure(width))
+        {
+            self.reported_rows
+                .store(usize::from(rows).max(1), Ordering::Release);
+        }
+        for child in self.children() {
+            child.measure_rows(width, components);
         }
     }
 
@@ -566,11 +620,8 @@ impl Panel {
                 changed |= visit(child, invalidation, replaced, order, states, visited, path);
                 path.pop();
             }
-            if changed {
-                widget.measured.take();
-                if let Kind::Container { spacing, .. } = &mut widget.kind {
-                    spacing.invalidate();
-                }
+            if changed && let Kind::Container { spacing, .. } = &mut widget.kind {
+                spacing.invalidate();
             }
             changed
         }
@@ -769,6 +820,11 @@ impl Panel {
             && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
         {
+            // A control that offers this key to its own list keeps it, so Tab
+            // accepts a candidate instead of leaving the control.
+            if self.focused_control_captures(&key) {
+                return self.route_to_focused(event);
+            }
             let backward =
                 key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
             return if self.step_focus(backward) {
@@ -777,17 +833,9 @@ impl Panel {
                 Dispatch::Ignored
             };
         }
-        if let Some(id) = self.focus.as_deref()
-            && let Some(mounted) = self
-                .components
-                .get_mut(id)
-                .filter(|s| s.visible)
-                .and_then(|s| s.custom.as_mut())
-        {
-            let result = mounted.event(id, true, event);
-            if result != Dispatch::Ignored {
-                return result;
-            }
+        let focused = self.route_to_focused(event);
+        if focused != Dispatch::Ignored {
+            return focused;
         }
         if let Some(key) = key {
             // Custom controls can bind modified keys. Built-in controls leave
@@ -875,6 +923,33 @@ impl Panel {
             }
             _ => Dispatch::Ignored,
         }
+    }
+
+    /// Whether the focused custom control asked to see `key` before the panel
+    /// handles it. Built-in controls never do.
+    fn focused_control_captures(&self, key: &KeyEvent) -> bool {
+        let Some(id) = self.focus.as_deref() else {
+            return false;
+        };
+        self.components
+            .get(id)
+            .filter(|state| state.visible)
+            .and_then(|state| state.custom.as_ref())
+            .is_some_and(|mounted| mounted.captures_key(key))
+    }
+
+    /// Route one event to the focused custom control, if it is visible.
+    fn route_to_focused(&mut self, event: &Event) -> Dispatch {
+        let Some(id) = self.focus.clone() else {
+            return Dispatch::Ignored;
+        };
+        let Some(state) = self.components.get_mut(&id).filter(|state| state.visible) else {
+            return Dispatch::Ignored;
+        };
+        let Some(mounted) = state.custom.as_mut() else {
+            return Dispatch::Ignored;
+        };
+        mounted.event(&id, true, event)
     }
 
     fn step_focus(&mut self, backward: bool) -> bool {
@@ -1058,6 +1133,7 @@ impl Painter<'_, '_> {
                     ComponentContext {
                         id,
                         area: rect,
+                        content_offset: bounds.rows_hidden_above(rect),
                         style,
                         highlight,
                         focused: self.focus == Some(id),
@@ -1174,6 +1250,9 @@ impl Painter<'_, '_> {
             }
             Kind::Scroll { id, content } => {
                 let viewport = usize::from(rect.height);
+                // Content is laid out at this width, so measure it before the
+                // scroll bounds and every intrinsic row below it are computed.
+                content.measure_rows(rect.width, self.components);
                 let content_height = content.natural_height().max(viewport);
                 let mut content_bounds = Bounds {
                     y: 0,

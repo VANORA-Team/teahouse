@@ -130,6 +130,56 @@ fn clipped_focus_pauses_editing_until_visible_again() {
     assert_eq!(panel.route(&key(KeyCode::Char('x'))), Dispatch::Ignored);
 }
 
+// A control that offers Tab to its own list keeps focus while the list is
+// open, and leaves the panel's cycle to every other key.
+#[test]
+fn a_control_that_captures_tab_keeps_focus_until_it_lets_go() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct Completion {
+        open: Arc<AtomicBool>,
+        keys: Arc<AtomicUsize>,
+    }
+
+    impl Component for Completion {
+        fn captures_key(&self, key: &KeyEvent) -> bool {
+            key.code == KeyCode::Tab && self.open.load(Ordering::Acquire)
+        }
+
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+
+        fn event(&mut self, _: &Event, _: &ComponentContext<'_>) -> Dispatch {
+            self.keys.fetch_add(1, Ordering::AcqRel);
+            Dispatch::Handled
+        }
+    }
+
+    let open = Arc::new(AtomicBool::new(true));
+    let keys = Arc::new(AtomicUsize::new(0));
+    let completion = || Completion {
+        open: Arc::clone(&open),
+        keys: Arc::clone(&keys),
+    };
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::component("draft", completion()),
+        Widget::input("next", ""),
+    ]));
+    paint(&mut panel, 10, 2);
+    assert_eq!(panel.focused(), Some("draft"));
+
+    assert_eq!(panel.route(&key(KeyCode::Tab)), Dispatch::Handled);
+    assert_eq!(panel.focused(), Some("draft"), "the list owns Tab");
+    assert_eq!(keys.load(Ordering::Acquire), 1, "the control saw the key");
+
+    open.store(false, Ordering::Release);
+    assert_eq!(panel.route(&key(KeyCode::Tab)), Dispatch::Handled);
+    assert_eq!(panel.focused(), Some("next"), "Tab cycles once it lets go");
+    assert_eq!(keys.load(Ordering::Acquire), 1, "and stops receiving Tab");
+}
+
 // Hosts sharing a panel with application shortcuts need an unambiguous handoff.
 #[test]
 fn modified_shortcuts_bubble_without_moving_focus_or_submitting() {
@@ -143,6 +193,8 @@ fn modified_shortcuts_bubble_without_moving_focus_or_submitting() {
         (KeyCode::Enter, KeyModifiers::SHIFT),
         (KeyCode::Left, KeyModifiers::ALT),
         (KeyCode::Esc, KeyModifiers::CONTROL),
+        // A key no control binds reaches the host untouched.
+        (KeyCode::F(1), KeyModifiers::NONE),
     ] {
         assert_eq!(panel.route(&modified(code, modifiers)), Dispatch::Ignored);
     }
@@ -377,6 +429,174 @@ fn scrolled_form_reveals_the_editor_after_a_bound_header_grows() {
     assert!(
         matches!(panel.dispatch(&key(KeyCode::Char('!'))), Some(PanelEvent::Changed {value, ..}) if value == "a!bcd")
     );
+}
+
+// A widget that wraps its own text reserves the rows it paints, so whatever
+// follows it is drawn and hit where it appears.
+#[test]
+fn rows_reported_for_a_width_reserve_scroll_content_and_keep_hits_aligned() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+
+    struct Note(Arc<AtomicU16>);
+
+    impl Component for Note {
+        fn render(&mut self, _: &mut Frame<'_>, cx: &ComponentContext<'_>) {
+            self.0.store(cx.area.height, Ordering::Release);
+        }
+    }
+
+    let painted = Arc::new(AtomicU16::new(0));
+    // The note wraps to two rows in the narrow pane and stays on one row wide.
+    let rows = |width: u16| if width >= 10 { 1 } else { 2 };
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::component("note", Note(Arc::clone(&painted))).rows_for(rows),
+            Widget::input("after", "X"),
+        ]),
+    ));
+
+    let wide = paint(&mut panel, 20, 4);
+    assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "X");
+    assert_eq!(
+        painted.load(Ordering::Acquire),
+        1,
+        "the note painted one row"
+    );
+
+    let narrow = paint(&mut panel, 6, 4);
+    assert_eq!(
+        narrow.backend().buffer()[(0, 2)].symbol(),
+        "X",
+        "the note reserved the rows it wraps to"
+    );
+    assert_eq!(painted.load(Ordering::Acquire), 2);
+
+    // A press on the row the input was drawn on reaches it, not the note.
+    assert!(
+        panel
+            .dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 0, 2))
+            .is_none()
+    );
+    assert_eq!(panel.focused(), Some("after"));
+    assert!(matches!(
+        panel.dispatch(&key(KeyCode::Char('!'))),
+        Some(PanelEvent::Changed { id, value }) if id == "after" && value == "!X"
+    ));
+}
+
+// A control can report its own height, so wrapping stays inside the control
+// and the widget after it is placed from the rows it reports.
+#[test]
+fn a_control_reports_the_rows_it_needs_for_its_width() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+
+    struct Wrap(Arc<AtomicU16>);
+
+    impl Component for Wrap {
+        fn measure(&mut self, width: u16) -> Option<u16> {
+            self.0.store(width, Ordering::Release);
+            Some(if width >= 10 { 1 } else { 3 })
+        }
+
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+    }
+
+    let measured = Arc::new(AtomicU16::new(0));
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::component("wrap", Wrap(Arc::clone(&measured))),
+            Widget::input("after", "X"),
+        ]),
+    ));
+
+    let narrow = paint(&mut panel, 6, 6);
+    assert_eq!(
+        measured.load(Ordering::Acquire),
+        6,
+        "the control measured the content width"
+    );
+    assert_eq!(narrow.backend().buffer()[(0, 3)].symbol(), "X");
+
+    let wide = paint(&mut panel, 20, 6);
+    assert_eq!(measured.load(Ordering::Acquire), 20);
+    assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "X");
+}
+
+// A control taller than its scrolling viewport maps a press to the row of its
+// own content that the pointer covers.
+#[test]
+fn a_scrolled_control_maps_screen_rows_to_its_content() {
+    use std::sync::{Arc, Mutex};
+
+    struct Rows(Arc<Mutex<Vec<usize>>>);
+
+    impl Component for Rows {
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+
+        fn event(&mut self, event: &Event, cx: &ComponentContext<'_>) -> Dispatch {
+            if let Event::Mouse(mouse) = event
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            {
+                self.0.lock().unwrap().push(cx.content_row(mouse.row));
+                return Dispatch::Handled;
+            }
+            Dispatch::Ignored
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::component("rows", Rows(Arc::clone(&seen))).rows_for(|_| 8),
+            Widget::text("tail"),
+        ]),
+    ));
+    paint(&mut panel, 10, 4);
+    // The scroll region holds the keys; a page down hides four of the eight rows.
+    assert_eq!(panel.dispatch(&key(KeyCode::PageDown)), None);
+    paint(&mut panel, 10, 4);
+
+    panel.dispatch(&mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [4],
+        "the first visible row is the control's fifth row"
+    );
+}
+
+// A row places each child in the rows that child needs; stretching is the
+// default and keeps the height the row was given.
+#[test]
+fn a_row_places_its_children_on_the_cross_axis() {
+    for (align, row) in [
+        (Align::Start, 0),
+        (Align::Center, 1),
+        (Align::End, 2),
+        (Align::Stretch, 0),
+    ] {
+        let mut panel =
+            Panel::new(Widget::row(vec![Widget::text("a"), Widget::text("b")]).align(align));
+        let screen = paint(&mut panel, 2, 3);
+        let buffer = screen.backend().buffer();
+        assert_eq!(buffer[(0, row)].symbol(), "a", "{align:?}");
+        assert_eq!(buffer[(1, row)].symbol(), "b", "{align:?}");
+        for other in (0..3).filter(|other| *other != row) {
+            assert_eq!(
+                buffer[(0, other)].symbol(),
+                " ",
+                "{align:?} left row {other} empty"
+            );
+        }
+    }
 }
 
 // A cap in the middle must not give the last pane all of the excess.

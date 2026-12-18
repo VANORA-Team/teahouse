@@ -19,7 +19,7 @@ pub use editor::Editor;
 pub use frame::FrameClock;
 pub use overlay::{Overlay, OverlayId, OverlayStack};
 pub use panel::{
-    Component, ComponentAddress, ComponentContext, ComponentResult, ComponentWake, Dispatch,
+    Align, Component, ComponentAddress, ComponentContext, ComponentResult, ComponentWake, Dispatch,
     ListItem, ListSelection, Memo, Panel, PanelEvent, Signal, Widget,
 };
 pub use ratatui;

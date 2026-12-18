@@ -1,10 +1,10 @@
 //! Cell allocation shared by ordinary containers and scrollable documents.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use ratatui::widgets::Padding;
 
-use super::{Bounds, ComponentState, Direction, Kind, Size, Widget, as_offset, reveal_row};
+use super::{Align, Bounds, ComponentState, Direction, Kind, Size, Widget, as_offset, reveal_row};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
@@ -27,6 +27,7 @@ impl Limits {
 pub(super) struct Spacing {
     gap: u16,
     padding: Padding,
+    cross: Align,
     cache: Mutex<Option<CachedLayout>>,
 }
 
@@ -63,6 +64,17 @@ impl Widget {
         self
     }
 
+    /// Place a row's children on the vertical axis instead of stretching them.
+    ///
+    /// Each child keeps the rows it needs and moves to the top, middle or
+    /// bottom of the row. Columns keep stretching their children.
+    pub fn align(mut self, align: Align) -> Self {
+        if let Kind::Container { spacing, .. } = &mut self.kind {
+            spacing.cross = align;
+        }
+        self
+    }
+
     /// Inset a row or column's children inside its allocated rectangle.
     pub fn padding(mut self, padding: Padding) -> Self {
         if let Kind::Container { spacing, .. } = &mut self.kind {
@@ -72,38 +84,41 @@ impl Widget {
     }
 
     pub(super) fn natural_height(&self) -> usize {
-        *self.measured.get_or_init(|| {
-            let rows = match &self.kind {
-                Kind::Text(text) => text.height(),
-                Kind::Input { .. } | Kind::Surface(_) | Kind::Custom { .. } => 1,
-                Kind::Bound { body, .. } => body.natural_height(),
-                Kind::Container {
-                    direction,
-                    children,
-                    spacing,
-                } => {
-                    let content = match direction {
-                        Direction::Vertical => children.iter().map(Self::intrinsic_height).fold(
-                            children
-                                .len()
-                                .saturating_sub(1)
-                                .saturating_mul(spacing.gap.into()),
-                            usize::saturating_add,
-                        ),
-                        Direction::Horizontal => {
-                            children.iter().map(Self::natural_height).max().unwrap_or(0)
-                        }
-                    };
-                    content
-                        .saturating_add(spacing.padding.top.into())
-                        .saturating_add(spacing.padding.bottom.into())
-                }
-                Kind::List { items, .. } => items.len().max(1),
-                Kind::Scroll { content, .. } => content.natural_height(),
-                Kind::Popup { height, .. } => (*height).into(),
-            };
-            self.height.constrain(rows)
-        })
+        let rows = match &self.kind {
+            Kind::Text(text) => text.height(),
+            Kind::Input { .. } => 1,
+            // A widget measured for a wider layout reports the rows it painted
+            // or one row until the scroll region measures it.
+            Kind::Surface(_) | Kind::Custom { .. } => {
+                self.reported_rows.load(Ordering::Acquire).max(1)
+            }
+            Kind::Bound { body, .. } => body.natural_height(),
+            Kind::Container {
+                direction,
+                children,
+                spacing,
+            } => {
+                let content = match direction {
+                    Direction::Vertical => children.iter().map(Self::intrinsic_height).fold(
+                        children
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_mul(spacing.gap.into()),
+                        usize::saturating_add,
+                    ),
+                    Direction::Horizontal => {
+                        children.iter().map(Self::natural_height).max().unwrap_or(0)
+                    }
+                };
+                content
+                    .saturating_add(spacing.padding.top.into())
+                    .saturating_add(spacing.padding.bottom.into())
+            }
+            Kind::List { items, .. } => items.len().max(1),
+            Kind::Scroll { content, .. } => content.natural_height(),
+            Kind::Popup { height, .. } => (*height).into(),
+        };
+        self.height.constrain(rows)
     }
 
     fn intrinsic_height(&self) -> usize {
@@ -250,22 +265,51 @@ impl Spacing {
         };
         let mut cache = self.cache.lock().unwrap();
         let intrinsic = bounds.intrinsic;
+        // A measured child changes the lengths an intrinsic column needs
+        // without changing its capacity, which a scroll region pads to at
+        // least the viewport, so those lengths come from the current
+        // measurements on every pass.
+        let reusable = !(intrinsic && matches!(direction, Direction::Vertical));
         let layout = match &*cache {
-            Some(cached) if cached.capacity == capacity && cached.intrinsic == intrinsic => cached,
+            Some(cached)
+                if reusable && cached.capacity == capacity && cached.intrinsic == intrinsic =>
+            {
+                cached
+            }
             _ => cache.insert(self.allocate(direction, children, capacity, intrinsic)),
         };
         let lengths = Arc::clone(&layout.lengths);
         let gap = layout.gap;
         drop(cache);
+        let cross = self.cross;
         let mut used = 0;
         (0..lengths.len()).map(move |index| {
             let length = lengths[index].min(capacity - used);
             let child = match direction {
-                Direction::Horizontal => Bounds {
-                    x: bounds.x.saturating_add(used as u16),
-                    width: length as u16,
-                    ..bounds
-                },
+                Direction::Horizontal => {
+                    let mut child = Bounds {
+                        x: bounds.x.saturating_add(used as u16),
+                        width: length as u16,
+                        ..bounds
+                    };
+                    if cross == Align::Stretch {
+                        child
+                    } else {
+                        // A placed child keeps the rows it needs; the room the
+                        // row has left decides where those rows start.
+                        let rows = children[index].intrinsic_height().min(bounds.height);
+                        let room = bounds.height.saturating_sub(rows);
+                        let offset = match cross {
+                            Align::Start => 0,
+                            Align::Center => room / 2,
+                            Align::End => room,
+                            Align::Stretch => 0,
+                        };
+                        child.height = rows;
+                        child.y = bounds.y.saturating_add(as_offset(offset));
+                        child
+                    }
+                }
                 Direction::Vertical => Bounds {
                     y: bounds.y.saturating_add(as_offset(used)),
                     height: length,

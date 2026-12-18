@@ -1,6 +1,6 @@
 //! Stateful controls hosted by a panel.
 
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style};
 use std::{
     any::{Any, TypeId},
@@ -14,10 +14,22 @@ use super::{Dispatch, Interactive, Invalidation, Kind, Panel, Widget};
 #[derive(Clone, Copy)]
 pub struct ComponentContext<'a> {
     pub id: &'a str,
+    /// The part of the control that is on screen. A control taller than a
+    /// scrolling viewport is clipped to the rows it can paint.
     pub area: Rect,
+    /// The row within the control that `area.y` shows, which is how many rows
+    /// a scrolling viewport hid above it.
+    pub content_offset: usize,
     pub focused: bool,
     pub style: Style,
     pub highlight: Style,
+}
+
+impl ComponentContext<'_> {
+    /// The row of this control that `screen_row` points at.
+    pub fn content_row(&self, screen_row: u16) -> usize {
+        self.content_offset + usize::from(screen_row.saturating_sub(self.area.y))
+    }
 }
 
 /// A worker may keep this handle. Removing the control retires its handle.
@@ -44,6 +56,23 @@ pub trait Component: Any + Send + Sync {
     /// By default an existing control keeps its local state. Implement this to
     /// adopt new configuration from the replacement of the same concrete type.
     fn update(&mut self, _next: Box<dyn Component>) {}
+    /// Report the rows this control needs at `width`, or `None` to keep the
+    /// one-row default. A scroll region asks before laying its content out, so
+    /// a control that wraps its own text reserves the rows it will paint.
+    fn measure(&mut self, _width: u16) -> Option<u16> {
+        None
+    }
+
+    /// Report a key this control takes before the panel's own Tab navigation.
+    ///
+    /// A control offering completions returns true for Tab while its list is
+    /// open, so Tab accepts a candidate instead of leaving the control. The
+    /// key then reaches [`Component::event`], which owns it: returning
+    /// [`Dispatch::Ignored`] keeps focus where it is rather than resuming the
+    /// panel's cycle. The default leaves every key to the panel.
+    fn captures_key(&self, _key: &KeyEvent) -> bool {
+        false
+    }
     fn render(&mut self, frame: &mut Frame<'_>, cx: &ComponentContext<'_>);
     fn event(&mut self, _event: &Event, _cx: &ComponentContext<'_>) -> Dispatch {
         Dispatch::Ignored
@@ -55,6 +84,7 @@ pub(super) struct Mounted {
     control: Box<dyn Component>,
     subscription: Option<Arc<MountToken>>,
     area: Rect,
+    content_offset: usize,
     style: Style,
     highlight: Style,
 }
@@ -67,6 +97,7 @@ impl Mounted {
             control,
             subscription: Some(subscription),
             area: Rect::default(),
+            content_offset: 0,
             style: Style::default(),
             highlight: Style::default(),
         }
@@ -76,8 +107,17 @@ impl Mounted {
         self.control.update(next);
     }
 
+    pub(super) fn measure(&mut self, width: u16) -> Option<u16> {
+        self.control.measure(width)
+    }
+
+    pub(super) fn captures_key(&self, key: &KeyEvent) -> bool {
+        self.control.captures_key(key)
+    }
+
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, cx: ComponentContext<'_>) {
         self.area = cx.area;
+        self.content_offset = cx.content_offset;
         self.style = cx.style;
         self.highlight = cx.highlight;
         self.control.render(frame, &cx);
@@ -90,6 +130,7 @@ impl Mounted {
                 id,
                 focused,
                 area: self.area,
+                content_offset: self.content_offset,
                 style: self.style,
                 highlight: self.highlight,
             },
