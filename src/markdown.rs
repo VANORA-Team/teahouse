@@ -16,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -169,7 +169,21 @@ pub fn render(text: &str, width: u16, style: &MarkdownStyle) -> Rendered {
     render_with(text, width, style, &Plain)
 }
 
+/// The destination a line defines for a reference link, as `[id]: url`.
+fn definition(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('[')?;
+    let close = rest.find("]:")?;
+    let id = rest[..close].trim();
+    let url = rest[close + 2..].trim();
+    (!id.is_empty() && !url.is_empty()).then_some((id, url))
+}
+
 /// Render `text` with `fences`, keeping each row's source range.
+///
+/// A reference link resolves against the definitions in this same text, which
+/// is what a block on its own can see; a definition line takes no row and
+/// shows nothing. An image shows its alt text and nothing is fetched.
 pub fn render_with(
     text: &str,
     width: u16,
@@ -186,11 +200,25 @@ pub fn render_with(
         source.push((offset, line));
         offset += chunk.len();
     }
+    let definitions: HashMap<String, String> = source
+        .iter()
+        .filter_map(|(_, line)| definition(line))
+        .map(|(id, url)| (id.to_lowercase(), url.to_owned()))
+        .collect();
+    let context = Context {
+        style,
+        definitions: &definitions,
+    };
     let mut index = 0;
     while index < source.len() {
         let (start, line) = source[index];
         index += 1;
         let range = start..start + line.len();
+        // A definition line names a destination for the links elsewhere, so it
+        // takes no row of its own.
+        if definition(line).is_some() {
+            continue;
+        }
         if line.trim().is_empty() {
             rendered.push(Line::default(), range, false, false);
             continue;
@@ -250,11 +278,11 @@ pub fn render_with(
             let end = body
                 .last()
                 .map_or(delimiter_start + delimiter.len(), |(range, _)| range.end);
-            rendered.table(header, body, width, style, range.start..end);
+            rendered.table(header, body, width, &context, range.start..end);
             continue;
         }
         if let Some(content) = heading(line) {
-            rendered.block("", content, width, style.heading, style, range);
+            rendered.block("", content, width, style.heading, &context, range);
             continue;
         }
         if let Some(item) = list_item(line) {
@@ -268,14 +296,14 @@ pub fn render_with(
                     item.separator
                 )
             };
-            rendered.block(&marker, item.content, width, style.text, style, range);
+            rendered.block(&marker, item.content, width, style.text, &context, range);
             continue;
         }
         if let Some(content) = line.trim_start().strip_prefix("> ") {
-            rendered.block("│ ", content, width, style.quote, style, range);
+            rendered.block("│ ", content, width, style.quote, &context, range);
             continue;
         }
-        rendered.block("", line, width, style.text, style, range);
+        rendered.block("", line, width, style.text, &context, range);
     }
     rendered
 }
@@ -293,6 +321,53 @@ fn link_tags(links: &[InlineLink], characters: usize) -> Vec<Option<usize>> {
         }
     }
     tags
+}
+
+/// What the block writers share: the styles to paint and the destinations a
+/// reference link can name.
+struct Context<'a> {
+    style: &'a MarkdownStyle,
+    definitions: &'a HashMap<String, String>,
+}
+
+/// A label the inline parser recognized, its destination and how much source
+/// it took.
+struct InlineLinkOut {
+    label: String,
+    /// The destination, or `None` for an image, whose alt text is all a
+    /// terminal can show.
+    url: Option<String>,
+    consumed: usize,
+}
+
+/// The label, destination and length of the link or image `text` starts with.
+fn link_at(text: &str, definitions: &HashMap<String, String>) -> Option<InlineLinkOut> {
+    let (image, rest) = match text.strip_prefix("![") {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('[')?),
+    };
+    let close = rest.find(']')?;
+    let label = unescape(&rest[..close]);
+    let after = &rest[close + 1..];
+    let (url, rest) = if let Some(after) = after.strip_prefix('(') {
+        let end = after.find(')')?;
+        (after[..end].to_owned(), &after[end + 1..])
+    } else {
+        let after = after.strip_prefix('[')?;
+        // A reference names its destination in a definition line. Without one
+        // the brackets are the text the author wrote.
+        let end = after.find(']')?;
+        let id = &after[..end];
+        let id = if id.is_empty() { &rest[..close] } else { id };
+        let url = definitions.get(&id.to_lowercase())?.clone();
+        (url, &after[end + 1..])
+    };
+    Some(InlineLinkOut {
+        label,
+        // An image keeps its alt text without a destination to open.
+        url: (!image).then_some(url),
+        consumed: text.len() - rest.len(),
+    })
 }
 
 /// A link the inline parser found, in characters of the line it produced.
@@ -434,7 +509,7 @@ impl Rendered {
         header: Vec<&str>,
         body: Vec<(Range<usize>, Vec<&str>)>,
         width: usize,
-        style: &MarkdownStyle,
+        context: &Context<'_>,
         source: Range<usize>,
     ) {
         let columns = header.len();
@@ -442,14 +517,19 @@ impl Rendered {
         rows.push(
             header
                 .iter()
-                .map(|cell| inline(cell, style.heading, style).0)
+                .map(|cell| inline(cell, context.style.heading, context).0)
                 .collect::<Vec<_>>(),
         );
         for (_, cells) in &body {
             rows.push(
                 (0..columns)
                     .map(|index| {
-                        inline(cells.get(index).copied().unwrap_or(""), style.text, style).0
+                        inline(
+                            cells.get(index).copied().unwrap_or(""),
+                            context.style.text,
+                            context,
+                        )
+                        .0
                     })
                     .collect::<Vec<_>>(),
             );
@@ -486,7 +566,7 @@ impl Rendered {
             let mut line = Vec::new();
             for (column, cells) in row.iter().enumerate() {
                 if column > 0 {
-                    line.push(Span::styled(" │ ".to_owned(), style.marker));
+                    line.push(Span::styled(" │ ".to_owned(), context.style.marker));
                 }
                 let (mut clipped, used) = take_width(cells, widths[column]);
                 line.append(&mut clipped);
@@ -507,11 +587,11 @@ impl Rendered {
         content: &str,
         width: usize,
         base: Style,
-        style: &MarkdownStyle,
+        context: &Context<'_>,
         source: Range<usize>,
     ) {
         let indent = visible_width(prefix);
-        let (spans, links) = inline(content, base, style);
+        let (spans, links) = inline(content, base, context);
         let tags = link_tags(
             &links,
             spans.iter().map(|span| span.content.chars().count()).sum(),
@@ -525,7 +605,7 @@ impl Rendered {
             if index == 0 {
                 if !prefix.is_empty() {
                     row.spans
-                        .insert(0, Span::styled(prefix.to_owned(), style.marker));
+                        .insert(0, Span::styled(prefix.to_owned(), context.style.marker));
                 }
             } else if indent > 0 {
                 row.spans.insert(0, Span::raw(" ".repeat(indent)));
@@ -618,7 +698,7 @@ fn unescape(text: &str) -> String {
 /// not nest: the markers inside a styled run are painted as written, except
 /// that escapes resolve to the character they show. A code span keeps its
 /// content literal, escapes included, and ends at the next backtick.
-fn inline(text: &str, base: Style, style: &MarkdownStyle) -> (Vec<Span<'static>>, Vec<InlineLink>) {
+fn inline(text: &str, base: Style, context: &Context<'_>) -> (Vec<Span<'static>>, Vec<InlineLink>) {
     let mut rendered = Vec::new();
     let mut links = Vec::new();
     let mut plain = String::new();
@@ -631,24 +711,24 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> (Vec<Span<'static>>
             continue;
         }
         // A link keeps its label; the destination is the application's to use.
-        if let Some(captured) = rest.strip_prefix('[')
-            && let Some(close) = captured.find("](")
-            && let Some(end) = captured[close + 2..].find(')')
-        {
+        // A reference link takes its destination from a definition line, and
+        // an image shows its alt text the same way, never fetching anything.
+        if let Some(destination) = link_at(rest, context.definitions) {
             if !plain.is_empty() {
                 let text = std::mem::take(&mut plain);
                 emitted += text.chars().count();
                 rendered.push(Span::styled(text, base));
             }
-            let label = unescape(&captured[..close]);
-            let width = label.chars().count();
-            links.push(InlineLink {
-                columns: emitted..emitted + width,
-                url: captured[close + 2..close + 2 + end].to_owned(),
-            });
+            let width = destination.label.chars().count();
+            if let Some(url) = destination.url {
+                links.push(InlineLink {
+                    columns: emitted..emitted + width,
+                    url,
+                });
+            }
             emitted += width;
-            rendered.push(Span::styled(label, base));
-            rest = &captured[close + 2 + end + 1..];
+            rendered.push(Span::styled(destination.label, base));
+            rest = &rest[destination.consumed..];
             continue;
         }
         let marker = ["**", "~~", "*", "_", "`"]
@@ -677,10 +757,10 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> (Vec<Span<'static>>
             rendered.push(Span::styled(text, base));
         }
         let styled = match marker {
-            "**" => style.strong,
-            "~~" => style.strike,
-            "`" => style.code,
-            _ => style.emphasis,
+            "**" => context.style.strong,
+            "~~" => context.style.strike,
+            "`" => context.style.code,
+            _ => context.style.emphasis,
         };
         let content = &rest[..end];
         let content = if marker == "`" {
@@ -770,6 +850,31 @@ mod tests {
         assert!(styled("b", Modifier::BOLD));
         assert!(styled("d", Modifier::ITALIC));
         assert!(styled("e", Modifier::DIM));
+    }
+
+    // A reference link takes its destination from a definition line, which
+    // takes no row of its own, and an image shows its alt text.
+    #[test]
+    fn a_reference_link_resolves_and_its_definition_takes_no_row() {
+        let style = MarkdownStyle::default();
+        let source = "See [the docs][docs] and [plain](https://plain.example)\n\n[docs]: https://example.com/docs\n";
+        let rendered = render(source, 80, &style);
+        assert_eq!(rendered.lines[0].to_string(), "See the docs and plain");
+        assert_eq!(rendered.lines.len(), 2, "the definition row stays out");
+        assert_eq!(rendered.link_at(0, 4), Some("https://example.com/docs"));
+        assert_eq!(rendered.link_at(0, 20), Some("https://plain.example"));
+
+        let missing = render("See [the docs][nope] here", 80, &style);
+        assert_eq!(missing.lines[0].to_string(), "See [the docs][nope] here");
+        assert!(missing.links.is_empty());
+
+        let image = render(
+            "An ![diagram](https://example.com/a.png) inline",
+            80,
+            &style,
+        );
+        assert_eq!(image.lines[0].to_string(), "An diagram inline");
+        assert!(image.links.is_empty(), "an image fetches nothing to open");
     }
 
     // A link keeps its label in the rows and reports the columns the label

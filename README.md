@@ -74,8 +74,10 @@ fenced code, bullet and numbered lists, blockquotes and tables; a nested list
 item keeps the depth it was written at, and a construct the renderer does not
 know keeps the text the author wrote. A link keeps its label and reports the
 columns the label was painted at, so `Rendered::link_at` finds its destination
-even after the paragraph wrapped, and a table narrows its widest columns until
-its rows fit the width. Code keeps its lines unwrapped, because wrapping source
+even after the paragraph wrapped, a reference link resolves against the
+definitions in the same text and those lines take no row, an image shows its alt
+text and fetches nothing, and a table narrows its widest columns until its rows
+fit the width. Code keeps its lines unwrapped, because wrapping source
 would move what the reader copies.
 
 ```rust
