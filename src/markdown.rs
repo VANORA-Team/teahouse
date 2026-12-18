@@ -48,12 +48,41 @@ impl Default for MarkdownStyle {
     }
 }
 
+/// Render a fenced block with the application's own rows.
+///
+/// `language` is the fence's info string, `source` its lines without the
+/// fences, and `width` the columns the document is laid out at. Return `None`
+/// for a language the renderer does not handle, which keeps the lines as
+/// written.
+pub trait FenceRenderer {
+    fn render(&self, language: &str, source: &[&str], width: usize) -> Option<Vec<Line<'static>>>;
+}
+
+/// Keeps every fence as written.
+struct Plain;
+
+impl FenceRenderer for Plain {
+    fn render(&self, _: &str, _: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
+        None
+    }
+}
+
 /// Render `text` into rows at most `width` columns wide.
 ///
 /// A code fence keeps its lines as written, because wrapping source would move
 /// what the reader copies. Every other block wraps at spaces, and a list or
 /// quote indents the rows its item continues on.
 pub fn lines(text: &str, width: u16, style: &MarkdownStyle) -> Vec<Line<'static>> {
+    lines_with(text, width, style, &Plain)
+}
+
+/// Render `text`, handing each fenced block to `fences`.
+pub fn lines_with(
+    text: &str,
+    width: u16,
+    style: &MarkdownStyle,
+    fences: &dyn FenceRenderer,
+) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut rows = Vec::new();
     let mut source = text.lines();
@@ -63,11 +92,25 @@ pub fn lines(text: &str, width: u16, style: &MarkdownStyle) -> Vec<Line<'static>
             continue;
         }
         if let Some(fence) = opening_fence(line) {
+            let language = line
+                .trim_start()
+                .trim_start_matches(fence.character)
+                .trim()
+                .to_owned();
+            let mut block = Vec::new();
             for code in source.by_ref() {
                 if is_closing_fence(code, fence) {
                     break;
                 }
-                rows.push(Line::styled(code.to_owned(), style.code));
+                block.push(code);
+            }
+            match fences.render(&language, &block, width) {
+                Some(rendered) => rows.extend(rendered),
+                None => rows.extend(
+                    block
+                        .into_iter()
+                        .map(|code| Line::styled(code.to_owned(), style.code)),
+                ),
             }
             continue;
         }
@@ -226,6 +269,28 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
 mod tests {
     use super::*;
 
+    struct Custom;
+
+    impl FenceRenderer for Custom {
+        fn render(
+            &self,
+            language: &str,
+            source: &[&str],
+            width: usize,
+        ) -> Option<Vec<Line<'static>>> {
+            match language {
+                "upper" => Some(
+                    source
+                        .iter()
+                        .map(|line| Line::raw(line.to_uppercase()))
+                        .collect(),
+                ),
+                "size" => Some(vec![Line::raw(format!("{width}"))]),
+                _ => None,
+            }
+        }
+    }
+
     fn rows(text: &str, width: u16) -> Vec<String> {
         lines(text, width, &MarkdownStyle::default())
             .iter()
@@ -284,5 +349,13 @@ mod tests {
             rows("```\nlet x = 1; let y = 2;\n```", 8),
             ["let x = 1; let y = 2;"]
         );
+    }
+
+    #[test]
+    fn a_fence_renderer_replaces_the_languages_it_handles() {
+        let source = "```upper\nabc\n```\n\n```size\nignored\n```\n\n```rs\nlet x = 1;\n```";
+        let rendered = lines_with(source, 20, &MarkdownStyle::default(), &Custom);
+        let rows: Vec<String> = rendered.iter().map(|line| line.to_string()).collect();
+        assert_eq!(rows, ["ABC", "", "20", "", "let x = 1;"]);
     }
 }

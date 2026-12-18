@@ -83,6 +83,11 @@ let rows = markdown::lines("# Notes\n\n- first\n- second\n", 40, &MarkdownStyle:
 palette. Paint the rows with any Ratatui widget, or hand them to
 `Widget::text(rows)` once they fit the space.
 
+`markdown::lines_with` hands each fenced block to a `FenceRenderer`, which
+receives the language, the source lines and the width. It returns its own rows
+for a language it handles and `None` to keep the block as written, which is
+where syntax highlighting, diagrams or a copy action belong.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
