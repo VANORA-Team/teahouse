@@ -187,6 +187,9 @@ impl Document {
     /// Change the cache budget, evicting what no longer fits.
     pub fn set_cache_limit(&mut self, rows: usize) {
         self.cache_limit = rows;
+        // This is a new cache-management call, not a continuation of the last
+        // layout call whose blocks were protected while its result was built.
+        self.begin_call();
         self.enforce_cache();
     }
 
@@ -195,11 +198,21 @@ impl Document {
         self.blocks.iter().map(|block| block.rows.len()).sum()
     }
 
+    /// Lay out a block without marking its rows as part of the call's result.
+    /// Geometry-only prefixes use this so they do not pin the cache.
+    fn layout_only(&mut self, index: usize, width: u16) {
+        self.blocks[index].layout(width);
+    }
+
+    /// Mark a block whose rows are needed by the current call's result.
+    fn retain(&mut self, index: usize) {
+        self.blocks[index].used = self.call;
+    }
+
     /// Lay one block out as part of the current call.
     fn lay(&mut self, index: usize, width: u16) {
-        let block = &mut self.blocks[index];
-        block.layout(width);
-        block.used = self.call;
+        self.layout_only(index, width);
+        self.retain(index);
     }
 
     /// Evict the least recently laid out blocks until the cache fits, keeping
@@ -335,15 +348,17 @@ impl Document {
         let mut rows = Vec::new();
         self.begin_call();
         if count == 0 {
+            self.enforce_cache();
             return rows;
         }
         let end = start.saturating_add(count);
         let mut row = 0;
         for index in 0..self.blocks.len() {
-            self.lay(index, width);
-            let block = &self.blocks[index];
-            let block_end = row + block.rows.len();
-            if block_end > start {
+            self.layout_only(index, width);
+            let block_end = row + self.blocks[index].rows.len();
+            if block_end > start && row < end {
+                self.retain(index);
+                let block = &self.blocks[index];
                 let first = start.saturating_sub(row);
                 let last = block.rows.len().min(end - row);
                 rows.extend_from_slice(&block.rows[first..last]);
@@ -366,11 +381,14 @@ impl Document {
         let mut start = 0;
         let mut text = None;
         for index in 0..self.blocks.len() {
-            self.lay(index, width);
-            let block = &self.blocks[index];
-            let end = start + block.rows.len();
+            self.layout_only(index, width);
+            let end = start + self.blocks[index].rows.len();
             if row < end {
-                text = block.rows.get(row - start).map(ToString::to_string);
+                self.retain(index);
+                text = self.blocks[index]
+                    .rows
+                    .get(row - start)
+                    .map(ToString::to_string);
                 break;
             }
             start = end;
@@ -444,12 +462,13 @@ impl Document {
         let mut start = 0;
         let mut parts = Vec::new();
         for index in 0..self.blocks.len() {
-            self.lay(index, width);
-            let block = &self.blocks[index];
-            let end = start + block.rows.len();
+            self.layout_only(index, width);
+            let end = start + self.blocks[index].rows.len();
             let first = rows.start.max(start);
             let last = rows.end.min(end);
             if first < last {
+                self.retain(index);
+                let block = &self.blocks[index];
                 let slice = block.source_slice(first - start, last - start, width);
                 if !slice.is_empty() {
                     parts.push(slice);
@@ -464,8 +483,8 @@ impl Document {
         parts.join("\n")
     }
 
-    /// The destination of the link painted at `row`, `column`, when one is
-    /// there.
+    /// The destination of the link painted at `row` and display `column`, when
+    /// one is there.
     ///
     /// The link comes from the block that owns the row, so a click lands on the
     /// destination that block's own render recorded, wherever the document
@@ -475,12 +494,12 @@ impl Document {
         let mut start = 0;
         let mut found = None;
         for index in 0..self.blocks.len() {
-            self.lay(index, width);
-            let block = &self.blocks[index];
-            let end = start + block.rows.len();
+            self.layout_only(index, width);
+            let end = start + self.blocks[index].rows.len();
             if row < end {
+                self.retain(index);
                 let local = row - start;
-                found = block
+                found = self.blocks[index]
                     .links
                     .iter()
                     .find(|link| link.row == local && link.columns.contains(&column))
@@ -527,7 +546,7 @@ impl Document {
         }
         self.begin_call();
         for before in 0..index {
-            self.lay(before, width);
+            self.layout_only(before, width);
         }
         let row = self.blocks[..index]
             .iter()
@@ -568,6 +587,13 @@ mod tests {
             text_rows(&mut document, 8),
             ["alpha", "beta", "second", "Title", "", "body"]
         );
+    }
+
+    #[test]
+    fn empty_text_lines_keep_their_rows() {
+        let mut document = Document::new();
+        document.push_text("a\n\nb");
+        assert_eq!(text_rows(&mut document, 10), ["a", "", "b"]);
     }
 
     #[test]
@@ -783,6 +809,42 @@ mod tests {
         assert_eq!(document.cached_rows(), 4, "the oldest block made room");
     }
 
+    #[test]
+    fn an_empty_window_still_enforces_the_cache_budget() {
+        let mut document = Document::new().with_cache_limit(1);
+        document.push_text("a").push_text("b").push_text("c");
+        document.rows(20);
+        assert_eq!(document.cached_rows(), 3);
+        assert!(document.rows_from(0, 0, 20).is_empty());
+        assert_eq!(document.cached_rows(), 1);
+    }
+
+    #[test]
+    fn lowering_the_budget_evicts_rows_from_the_previous_call() {
+        let mut document = Document::new();
+        document.push_text("a").push_text("b").push_text("c");
+        document.rows(20);
+        assert_eq!(document.cached_rows(), 3);
+        document.set_cache_limit(1);
+        assert_eq!(document.cached_rows(), 1);
+    }
+
+    #[test]
+    fn a_deep_window_does_not_pin_its_geometry_prefix() {
+        let mut document = Document::new().with_cache_limit(1);
+        document.push_text("a").push_text("b").push_text("c");
+        assert_eq!(window_rows(&mut document, 2, 1, 20), ["c"]);
+        assert_eq!(document.cached_rows(), 1);
+    }
+
+    #[test]
+    fn reading_one_deep_row_does_not_pin_its_geometry_prefix() {
+        let mut document = Document::new().with_cache_limit(0);
+        document.push_text("a").push_text("b").push_text("c");
+        assert_eq!(document.row_text(2, 20).as_deref(), Some("c"));
+        assert_eq!(document.cached_rows(), 1);
+    }
+
     // Rows evicted under the budget render identically when they come back.
     #[test]
     fn an_evicted_block_lays_out_to_the_same_rows() {
@@ -922,6 +984,23 @@ mod tests {
             document.link_at_screen(6, 1, window, 1, 40).as_deref(),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn wide_link_columns_survive_screen_mapping() {
+        let mut document = Document::new();
+        document.push_markdown("见[文档](https://example.com)");
+        let window = ratatui::layout::Rect::new(0, 0, 20, 1);
+        assert_eq!(
+            document.link_at_screen(2, 0, window, 0, 80).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            document.link_at_screen(5, 0, window, 0, 80).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(document.link_at_screen(1, 0, window, 0, 80), None);
+        assert_eq!(document.link_at_screen(6, 0, window, 0, 80), None);
     }
 
     #[test]
