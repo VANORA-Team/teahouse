@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use ratatui::text::Line;
+use ratatui::{layout::Rect, text::Line};
 
 use crate::markdown::{self, MarkdownStyle};
 use crate::text::wrap_line;
@@ -466,6 +466,29 @@ impl Document {
         found
     }
 
+    /// The destination of the link under a terminal point in a scrolled
+    /// window, when one is painted there.
+    ///
+    /// `window` is where the viewport sits and `offset` is the document row it
+    /// starts at, the same pair [`crate::Selection::paint`] takes, so a click
+    /// and the highlight it belongs to agree on the mapping.
+    pub fn link_at_screen(
+        &mut self,
+        column: u16,
+        row: u16,
+        window: Rect,
+        offset: usize,
+        width: u16,
+    ) -> Option<String> {
+        if column < window.x || column >= window.right() || row < window.y || row >= window.bottom()
+        {
+            return None;
+        }
+        let document_row = offset + usize::from(row - window.y);
+        let document_column = usize::from(column - window.x);
+        self.link_at(document_row, document_column, width)
+    }
+
     /// The index of the first row the block at `index` starts on at `width`, or
     /// `None` when `index` is past the last block.
     ///
@@ -832,5 +855,45 @@ mod tests {
             Some("https://example.com")
         );
         assert_eq!(document.link_at(2, 0, 9), None, "the wrapped row is text");
+    }
+
+    #[test]
+    fn a_click_on_a_scrolled_window_finds_the_link_under_it() {
+        let mut document = Document::new();
+        document.push_text("one");
+        document.push_markdown("see [docs](https://example.com) now");
+        let window = Rect::new(2, 1, 20, 3);
+        // The link label starts at document row 1, column 4. The window shows
+        // document row 0 at screen row 1, so the label sits at (6, 2).
+        assert_eq!(
+            document.link_at_screen(6, 2, window, 0, 40).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            document.link_at_screen(5, 2, window, 0, 40),
+            None,
+            "before it"
+        );
+        assert_eq!(
+            document.link_at_screen(6, 1, window, 0, 40),
+            None,
+            "the row above"
+        );
+        assert_eq!(
+            document.link_at_screen(1, 2, window, 0, 40),
+            None,
+            "left of the window"
+        );
+        assert_eq!(
+            document.link_at_screen(6, 4, window, 0, 40),
+            None,
+            "below the window"
+        );
+
+        // Scrolling one row down puts the link row at the top of the window.
+        assert_eq!(
+            document.link_at_screen(6, 1, window, 1, 40).as_deref(),
+            Some("https://example.com")
+        );
     }
 }

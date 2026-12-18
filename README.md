@@ -179,7 +179,8 @@ first. `row_text` reads one painted row back as plain text, which is what a copy
 or a diagnostic shows, and `find` returns the rows that contain a needle without
 case, paying for the whole document because search reads every row. `link_at`
 finds the link destination painted under a row and column, whichever block owns
-that row. `source_of`
+that row, and `link_at_screen` does the same for a click in a scrolled window.
+`source_of`
 turns a row range back into the source behind it, keeping the Markdown markers a
 selection was written with, so copying a visible range yields text a user can
 paste back.
