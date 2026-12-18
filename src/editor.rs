@@ -16,9 +16,10 @@ use crate::{Component, ComponentContext, Dispatch, PanelEvent, text::grapheme_wi
 /// Each edit (including a multiline paste) emits one [`PanelEvent::Changed`].
 /// Ctrl+Z undoes an edit and Ctrl+Y or Ctrl+Shift+Z redoes it.
 ///
-/// Arrows move by grapheme or display row, Page Up/Down by viewport, and Home/End
-/// to the logical line boundaries (document boundaries with Ctrl). Hold Shift to
-/// extend the selection, drag with the left button, or press Ctrl+A to select all.
+/// Arrows move by grapheme or display row, Ctrl+Left/Right by word, Page Up/Down
+/// by viewport, and Home/End to the logical line boundaries (document boundaries
+/// with Ctrl). Hold Shift to extend the selection, drag with the left button, or
+/// press Ctrl+A to select all. Ctrl+Backspace and Ctrl+Delete remove a word.
 /// Scrolling the wheel leaves the caret in place until the next edit or movement.
 pub struct Editor {
     text: String,
@@ -67,6 +68,16 @@ fn normalize(mut text: String) -> String {
     }
     text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
     text
+}
+
+// A word is a run of graphemes whose first character is alphanumeric or an
+// underscore. The first character decides so a grapheme that joins a base with
+// combining marks stays one word character instead of splitting the cluster.
+fn word_grapheme(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 // A narrow viewport still needs a visible, addressable cell for each cluster.
@@ -160,6 +171,22 @@ impl Editor {
         self.replace(range, "")
     }
 
+    // The word deletions take the same replace path as the grapheme deletions,
+    // so a selection is replaced and the whole deletion is one undoable edit.
+    fn delete_word_backward(&mut self) -> bool {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.word_start()..self.caret.position);
+        self.replace(range, "")
+    }
+
+    fn delete_word_forward(&mut self) -> bool {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.caret.position..self.word_end());
+        self.replace(range, "")
+    }
+
     /// Undo the last edit, reporting whether anything was undone.
     pub fn undo(&mut self) -> bool {
         self.history(false)
@@ -249,6 +276,39 @@ impl Editor {
         }
     }
 
+    // A word boundary on either side of the caret: separators are skipped first,
+    // then the run of word graphemes, so no step ever stops inside a word or a
+    // cluster. The caret stays put when no word remains in that direction.
+    fn word_start(&self) -> usize {
+        let at = self.caret.position;
+        let mut start = at;
+        let mut in_word = false;
+        for (index, grapheme) in self.text[..at].grapheme_indices(true).rev() {
+            if word_grapheme(grapheme) {
+                in_word = true;
+                start = index;
+            } else if in_word {
+                break;
+            }
+        }
+        start
+    }
+
+    fn word_end(&self) -> usize {
+        let at = self.caret.position;
+        let mut end = at;
+        let mut in_word = false;
+        for (index, grapheme) in self.text[at..].grapheme_indices(true) {
+            if word_grapheme(grapheme) {
+                in_word = true;
+                end = at + index + grapheme.len();
+            } else if in_word {
+                break;
+            }
+        }
+        end
+    }
+
     // Painting, hit testing and vertical movement share the same visual rows.
     // A soft break belongs to the following row, a newline to the preceding one.
     fn layout(&mut self, area: Rect) -> usize {
@@ -325,6 +385,17 @@ impl Editor {
         let position = match code {
             KeyCode::Home if ctrl => 0,
             KeyCode::End if ctrl => self.text.len(),
+            // Guarded Ctrl arms must precede the plain Ctrl fallback below.
+            KeyCode::Left | KeyCode::Right if ctrl => {
+                let forward = code == KeyCode::Right;
+                if !extend && let Some(range) = self.selection() {
+                    if forward { range.end } else { range.start }
+                } else if forward {
+                    self.word_end()
+                } else {
+                    self.word_start()
+                }
+            }
             _ if ctrl => return false,
             KeyCode::Home => self.text[..at].rfind('\n').map_or(0, |i| i + 1),
             KeyCode::End => self.text[at..]
@@ -437,6 +508,8 @@ impl Component for Editor {
                         });
                         self.replace(range, "")
                     }
+                    KeyCode::Backspace if ctrl => self.delete_word_backward(),
+                    KeyCode::Delete if ctrl => self.delete_word_forward(),
                     _ if self.navigate(*code, *modifiers, cx.area) => false,
                     _ => return Dispatch::Ignored,
                 }
@@ -512,6 +585,10 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn press(editor: &mut Editor, code: KeyCode, modifiers: KeyModifiers) -> Dispatch {
+        editor.event(&key(code, modifiers), &context())
     }
 
     fn changed(value: &str) -> Dispatch {
@@ -650,5 +727,163 @@ mod tests {
         assert!(editor.insert("x"));
         assert_eq!(editor.text(), "x");
         assert_eq!(editor.selection(), None);
+    }
+
+    #[test]
+    fn ctrl_arrows_move_by_word_across_spaces_punctuation_and_newlines() {
+        let mut editor = Editor::new("alpha beta,\ngamma");
+        let ctrl = KeyModifiers::CONTROL;
+        for (code, caret) in [
+            (KeyCode::Left, 12),
+            (KeyCode::Left, 6),
+            (KeyCode::Left, 0),
+            (KeyCode::Left, 0),
+            (KeyCode::Right, 5),
+            (KeyCode::Right, 10),
+            (KeyCode::Right, 17),
+            (KeyCode::Right, 17),
+        ] {
+            assert_eq!(press(&mut editor, code, ctrl), Dispatch::Handled);
+            assert_eq!(editor.caret(), caret);
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_extends_by_word_and_a_plain_move_collapses_the_selection() {
+        let mut editor = Editor::new("alpha beta, gamma");
+        let ctrl = KeyModifiers::CONTROL;
+        let shift = KeyModifiers::SHIFT;
+        assert_eq!(
+            press(&mut editor, KeyCode::Left, ctrl | shift),
+            Dispatch::Handled
+        );
+        assert_eq!(editor.selection(), Some(12..17));
+        assert_eq!(&editor.text()[editor.selection().unwrap()], "gamma");
+        assert_eq!(
+            press(&mut editor, KeyCode::Left, ctrl | shift),
+            Dispatch::Handled
+        );
+        assert_eq!(&editor.text()[editor.selection().unwrap()], "beta, gamma");
+
+        // A move without Shift collapses the selection to the direction's edge.
+        assert_eq!(press(&mut editor, KeyCode::Right, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 17);
+        assert_eq!(editor.selection(), None);
+        assert_eq!(
+            press(&mut editor, KeyCode::Left, ctrl | shift),
+            Dispatch::Handled
+        );
+        assert_eq!(editor.selection(), Some(12..17));
+        assert_eq!(press(&mut editor, KeyCode::Left, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 12);
+        assert_eq!(editor.selection(), None);
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_to_the_previous_word_start_as_one_edit() {
+        let mut editor = Editor::new("one two, three");
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            changed("one two, ")
+        );
+        assert_eq!(editor.caret(), 9);
+
+        // Undo restores the entire word deletion and the caret it started from.
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('z'), ctrl),
+            changed("one two, three")
+        );
+        assert_eq!(editor.caret(), 14);
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            changed("one two, ")
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            changed("one ")
+        );
+        assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed(""));
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            Dispatch::Handled
+        );
+
+        // A selection is replaced instead of extending the deletion past it.
+        let mut editor = Editor::new("one two three");
+        editor.select_all();
+        assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed(""));
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('z'), ctrl),
+            changed("one two three")
+        );
+        assert_eq!(editor.selection(), Some(0..13));
+    }
+
+    #[test]
+    fn ctrl_delete_deletes_to_the_next_word_end_as_one_edit() {
+        let mut editor = Editor::new("one two, three");
+        editor.set_caret(0, false);
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            press(&mut editor, KeyCode::Delete, ctrl),
+            changed(" two, three")
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Delete, ctrl),
+            changed(", three")
+        );
+        assert_eq!(press(&mut editor, KeyCode::Delete, ctrl), changed(""));
+        assert_eq!(press(&mut editor, KeyCode::Delete, ctrl), Dispatch::Handled);
+
+        // A selection in either direction is replaced.
+        let mut editor = Editor::new("one two three");
+        assert_eq!(
+            press(&mut editor, KeyCode::Left, ctrl | KeyModifiers::SHIFT),
+            Dispatch::Handled
+        );
+        assert_eq!(editor.selection(), Some(8..13));
+        assert_eq!(
+            press(&mut editor, KeyCode::Delete, ctrl),
+            changed("one two ")
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Char('z'), ctrl),
+            changed("one two three")
+        );
+        assert_eq!(editor.selection(), Some(8..13));
+    }
+
+    #[test]
+    fn ctrl_word_editing_keeps_cjk_and_joined_graphemes_whole() {
+        let mut editor = Editor::new("你好 世界");
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(press(&mut editor, KeyCode::Left, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 7);
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            changed("世界")
+        );
+        assert_eq!(
+            press(&mut editor, KeyCode::Backspace, ctrl),
+            Dispatch::Handled
+        );
+        assert_eq!(press(&mut editor, KeyCode::Delete, ctrl), changed(""));
+
+        // CJK graphemes are word characters, so an unpunctuated run is one word.
+        let mut editor = Editor::new("你好世界");
+        assert_eq!(press(&mut editor, KeyCode::Left, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 0);
+        assert_eq!(press(&mut editor, KeyCode::Right, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 12);
+
+        // A joined emoji separates words and is never split by word editing.
+        let mut editor = Editor::new("a👩‍💻界");
+        assert_eq!(press(&mut editor, KeyCode::Left, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 12);
+        assert_eq!(press(&mut editor, KeyCode::Right, ctrl), Dispatch::Handled);
+        assert_eq!(editor.caret(), 15);
+        assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed("a👩‍💻"));
+        assert_eq!(press(&mut editor, KeyCode::Backspace, ctrl), changed(""));
     }
 }
