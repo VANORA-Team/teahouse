@@ -172,7 +172,9 @@ let status = Widget::reactive(move || {
   termination signals.
 - With a `Panel`, compose styled `Widget::text`, rows, columns, single-line
   inputs, lists, vertical scroll regions, and centered popups. Text follows the
-  supplied Ratatui lines, with clipping at the widget boundary. Containers
+  supplied Ratatui lines, with clipping at the widget boundary; `Widget::wrap`
+  breaks it at spaces instead, and between graphemes when a word is longer than
+  the row. Containers
   distribute remaining cells across their flexible children. Use
   `Widget::length` for fixed dimensions on the container axis. `Widget::grow`
   sets a relative share of the remaining space. For example, two siblings with

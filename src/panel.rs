@@ -105,6 +105,7 @@ pub struct Widget {
     role: Role,
     /// The rows this widget last reported for a width; zero until it is measured.
     reported_rows: AtomicUsize,
+    wrap: bool,
     rows_for: Option<Arc<dyn Fn(u16) -> u16 + Send + Sync>>,
 }
 
@@ -209,6 +210,7 @@ impl Widget {
             highlight: None,
             role: Role::Inherit,
             reported_rows: AtomicUsize::new(0),
+            wrap: false,
             rows_for: None,
         }
     }
@@ -288,6 +290,17 @@ impl Widget {
         self
     }
 
+    /// Break text at spaces to fit the width it is painted at.
+    ///
+    /// A word longer than the available columns is broken between graphemes,
+    /// so wide characters never straddle the edge. A scrolling viewport
+    /// measures the wrapped rows before laying the content out; elsewhere set
+    /// `min_height` or `length` for the rows the text needs.
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
+    }
+
     /// Report the rows this widget needs at the width it is given.
     ///
     /// A scroll region measures its content before laying it out, so a widget
@@ -339,6 +352,16 @@ impl Widget {
     /// its tallest child, so its children are measured at the row's own width
     /// and the share each one ends up with is left to layout.
     fn measure_rows(&self, width: u16, components: &mut HashMap<String, ComponentState>) {
+        if self.wrap
+            && let Kind::Text(text) = &self.kind
+        {
+            let rows: usize = text
+                .lines
+                .iter()
+                .map(|line| wrap_line(line, usize::from(width.max(1))).len())
+                .sum();
+            self.reported_rows.store(rows.max(1), Ordering::Release);
+        }
         if let Some(rows) = &self.rows_for {
             let rows = usize::from(rows(width)).max(1);
             self.reported_rows.store(rows, Ordering::Release);
@@ -1159,8 +1182,21 @@ impl Painter<'_, '_> {
             Kind::Bound { body, .. } => self.paint(body, bounds, rect, style),
             Kind::Text(text) => {
                 let start = bounds.rows_hidden_above(rect);
-                for (row, line) in (rect.y..rect.bottom()).zip(text.lines.iter().skip(start)) {
-                    self.line(rect, row, line, style.patch(text.style));
+                let row_style = style.patch(text.style);
+                if widget.wrap {
+                    let width = usize::from(bounds.width.max(1));
+                    let rows: Vec<Line<'static>> = text
+                        .lines
+                        .iter()
+                        .flat_map(|line| wrap_line(line, width))
+                        .collect();
+                    for (row, line) in (rect.y..rect.bottom()).zip(rows.iter().skip(start)) {
+                        self.line(rect, row, line, row_style);
+                    }
+                } else {
+                    for (row, line) in (rect.y..rect.bottom()).zip(text.lines.iter().skip(start)) {
+                        self.line(rect, row, line, row_style);
+                    }
                 }
             }
             Kind::Container {
@@ -1343,6 +1379,64 @@ impl Painter<'_, '_> {
         self.frame.buffer_mut().set_style(area, style);
         self.frame.render_widget(line, area);
     }
+}
+
+/// Break `line` into rows of at most `width` columns.
+///
+/// A row breaks at its last space, which the wrap drops, so words stay whole
+/// when they fit. A word longer than the row is broken between graphemes, and
+/// a grapheme wider than the row still takes a row of its own.
+fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut graphemes: Vec<(String, Style)> = Vec::new();
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        for grapheme in span.content.graphemes(true) {
+            graphemes.push((grapheme.to_owned(), style));
+        }
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < graphemes.len() {
+        let mut columns = 0;
+        let mut end = start;
+        let mut space = None;
+        while end < graphemes.len() {
+            let (text, _) = &graphemes[end];
+            let cells = grapheme_width(text);
+            if columns + cells > width {
+                break;
+            }
+            if text == " " {
+                space = Some(end);
+            }
+            columns += cells;
+            end += 1;
+        }
+        // Break at the last space, dropping it, or at the edge of the word.
+        let mut next = end;
+        if end < graphemes.len()
+            && let Some(space) = space.filter(|space| *space > start)
+        {
+            end = space;
+            next = space + 1;
+        }
+        if end == start {
+            end = start + 1;
+            next = end;
+        }
+        rows.push(Line::from(
+            graphemes[start..end]
+                .iter()
+                .map(|(text, style)| Span::styled(text.clone(), *style))
+                .collect::<Vec<_>>(),
+        ));
+        start = next;
+    }
+    if rows.is_empty() {
+        rows.push(Line::default());
+    }
+    rows
 }
 
 fn single_line(text: &str) -> String {

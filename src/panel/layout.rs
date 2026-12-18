@@ -96,7 +96,14 @@ impl Widget {
 
     pub(super) fn natural_height(&self) -> usize {
         let rows = match &self.kind {
-            Kind::Text(text) => text.height(),
+            Kind::Text(text) => {
+                let wrapped = self.reported_rows.load(Ordering::Acquire);
+                if self.wrap && wrapped > 0 {
+                    wrapped
+                } else {
+                    text.height()
+                }
+            }
             Kind::Input { .. } => 1,
             // A widget measured for a wider layout reports the rows it painted
             // or one row until the scroll region measures it.
@@ -154,7 +161,7 @@ impl Widget {
             Size::Grow(weight) => Slot::flexible(weight),
             Size::Auto => match (&self.kind, axis) {
                 (Kind::Bound { body, .. }, _) => body.allocation(axis, intrinsic),
-                (Kind::Text(text), Direction::Vertical) => Slot::fixed(text.height()),
+                (Kind::Text(_), Direction::Vertical) => Slot::fixed(self.intrinsic_height()),
                 (Kind::Input { .. }, Direction::Vertical) => Slot::fixed(1),
                 _ => Slot::flexible(1),
             },

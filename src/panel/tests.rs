@@ -599,6 +599,55 @@ fn justify_distributes_the_space_fixed_children_leave() {
     }
 }
 
+// Wrapped text reserves the rows it breaks into, so the widget after it keeps
+// its place, and a wide word is broken where the columns end.
+#[test]
+fn wrapped_text_reserves_its_rows_and_breaks_wide_words() {
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::text("one two three").wrap(),
+            Widget::input("after", "X"),
+        ]),
+    ));
+    // Three words over ten columns take two rows.
+    let narrow = paint(&mut panel, 10, 6);
+    assert_eq!(narrow.backend().buffer()[(0, 0)].symbol(), "o");
+    assert_eq!(narrow.backend().buffer()[(0, 1)].symbol(), "t");
+    assert_eq!(narrow.backend().buffer()[(0, 2)].symbol(), "X");
+
+    // One row holds the whole sentence once there is room for it.
+    let wide = paint(&mut panel, 20, 6);
+    assert_eq!(wide.backend().buffer()[(0, 0)].symbol(), "o");
+    assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "X");
+
+    // Wide characters keep their two columns and never straddle the edge.
+    let mut wide_table = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::text("界界界").wrap(),
+            Widget::input("after", "X"),
+        ]),
+    ));
+    let cells = paint(&mut wide_table, 5, 6);
+    let buffer = cells.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "界");
+    assert_eq!(buffer[(2, 0)].symbol(), "界");
+    assert_eq!(buffer[(0, 1)].symbol(), "界");
+    assert_eq!(buffer[(0, 2)].symbol(), "X");
+
+    // Without wrapping the same text stays on its single row.
+    let mut clipped = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::column(vec![
+            Widget::text("one two three"),
+            Widget::input("after", "X"),
+        ]),
+    ));
+    let plain = paint(&mut clipped, 10, 6);
+    assert_eq!(plain.backend().buffer()[(0, 1)].symbol(), "X");
+}
+
 // A row places each child in the rows that child needs; stretching is the
 // default and keeps the height the row was given.
 #[test]
