@@ -198,6 +198,31 @@ a selection with Shift and the arrows, and copies it with `y`. The window shows
 that the highlight and the copy come from the same rows, and quitting prints the
 last copy after the terminal is restored.
 
+## Measure a document
+
+```sh
+cargo test --release --locked -p teahouse --test perf_bench -- --ignored --nocapture --test-threads=1
+```
+
+The ignored benchmark lays out 2000 Markdown blocks at width 120 and prints the
+best and mean of seven rounds per case, each round repeating the setup its unit
+of work needs so a cached call from an earlier round cannot look cheap. On one
+machine it reported 22000 rows and:
+
+| workload | best |
+| --- | --- |
+| build and lay out 2000 blocks | 46 ms |
+| build a document, paint its first window | 0.44 ms |
+| width change relayout | 45 ms |
+| append one block, repaint every row | 0.01 ms |
+| replace one block, repaint every row | 0.03 ms |
+| scroll one window down | 0.11 ms |
+| copy a 40-row selection | 0.04 ms |
+
+The first window of a document costs a thousandth of a full layout because
+`rows_from` stops at the window, and a later append or replace costs a thousandth
+because every other block keeps its rows.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.
