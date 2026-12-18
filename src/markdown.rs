@@ -57,6 +57,43 @@ impl Default for MarkdownStyle {
     }
 }
 
+/// The rendering choices a host can make without changing the styles.
+///
+/// The defaults are the ones this crate documents: a round bullet and link
+/// labels without a hyperlink wrapper. A host that keeps the source's own
+/// markers passes its own bullet, and one whose terminal speaks OSC 8 asks for
+/// hyperlinks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkdownOptions {
+    /// The character a bullet starts with.
+    pub bullet: char,
+    /// Whether a link label carries an OSC 8 hyperlink for its destination.
+    pub hyperlinks: bool,
+    /// How a table draws its edges and rules.
+    pub table: TableStyle,
+}
+
+/// How a rendered table separates its cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableStyle {
+    /// A ` │ ` run between cells and no outer border, which keeps a narrow
+    /// table readable.
+    #[default]
+    Separators,
+    /// Box-drawing edges and rules around the header and the body.
+    Box,
+}
+
+impl Default for MarkdownOptions {
+    fn default() -> Self {
+        Self {
+            bullet: '•',
+            hyperlinks: false,
+            table: TableStyle::Separators,
+        }
+    }
+}
+
 /// Render a fenced block with the application's own rows.
 ///
 /// `language` is the fence's info string, `source` its lines without the
@@ -217,6 +254,17 @@ pub fn render_with(
     style: &MarkdownStyle,
     fences: &dyn FenceRenderer,
 ) -> Rendered {
+    render_with_options(text, width, style, fences, MarkdownOptions::default())
+}
+
+/// Render `text` with `fences` and the host's own choices.
+pub fn render_with_options(
+    text: &str,
+    width: u16,
+    style: &MarkdownStyle,
+    fences: &dyn FenceRenderer,
+    options: MarkdownOptions,
+) -> Rendered {
     let width = usize::from(width.max(1));
     let mut rendered = Rendered::default();
     let mut source = Vec::new();
@@ -231,6 +279,7 @@ pub fn render_with(
     let context = Context {
         style,
         definitions: &definitions,
+        options,
     };
     let mut index = 0;
     while index < source.len() {
@@ -310,7 +359,7 @@ pub fn render_with(
         }
         if let Some(item) = list_item(line) {
             let marker = if item.separator.is_empty() {
-                format!("{}• ", " ".repeat(item.indent))
+                format!("{}{} ", " ".repeat(item.indent), context.options.bullet)
             } else {
                 format!(
                     "{}{}{} ",
@@ -365,6 +414,7 @@ fn span_link_tags(spans: &[Span<'_>], links: &[InlineLink]) -> Vec<Option<usize>
 struct Context<'a> {
     style: &'a MarkdownStyle,
     definitions: &'a HashMap<String, String>,
+    options: MarkdownOptions,
 }
 
 /// A label the inline parser recognized, its destination and how much source
@@ -568,6 +618,54 @@ impl Rendered {
         });
     }
 
+    /// Render a table with box-drawing edges and rules.
+    fn table_boxed(
+        &mut self,
+        rows: Vec<Vec<TableCell>>,
+        ranges: Vec<Range<usize>>,
+        widths: &[usize],
+        context: &Context<'_>,
+        source: Range<usize>,
+    ) {
+        let rule = |left: &str, joint: &str, right: &str| {
+            let mut spans = vec![Span::styled(left.to_owned(), context.style.marker)];
+            for (index, width) in widths.iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(joint.to_owned(), context.style.marker));
+                }
+                spans.push(Span::styled("─".repeat(*width + 2), context.style.marker));
+            }
+            spans.push(Span::styled(right.to_owned(), context.style.marker));
+            Line::from(spans)
+        };
+        self.push(rule("┌", "┬", "┐"), source.clone(), false, false);
+        for (index, (row, range)) in rows.iter().zip(&ranges).enumerate() {
+            let mut line = vec![Span::styled("│".to_owned(), context.style.marker)];
+            let mut offset = 2;
+            for (column, cell) in row.iter().enumerate() {
+                if column > 0 {
+                    line.push(Span::styled("│".to_owned(), context.style.marker));
+                    offset += 1;
+                }
+                line.push(Span::raw(" "));
+                let (clipped, tags, used) = take_tagged_width(cell, widths[column]);
+                self.record_links(self.lines.len(), offset, &clipped, &tags, &cell.links);
+                line.extend(clipped.spans);
+                if used < widths[column] {
+                    line.push(Span::raw(" ".repeat(widths[column] - used)));
+                }
+                line.push(Span::raw(" "));
+                offset += widths[column] + 2;
+            }
+            line.push(Span::styled("│".to_owned(), context.style.marker));
+            self.push(Line::from(line), range.clone(), false, false);
+            if index == 0 {
+                self.push(rule("├", "┼", "┤"), source.clone(), false, false);
+            }
+        }
+        self.push(rule("└", "┴", "┘"), source, false, false);
+    }
+
     /// Render a table under `width` columns, narrowing the widest columns
     /// until every row fits.
     fn table(
@@ -625,8 +723,12 @@ impl Rendered {
             total -= 1;
         }
         let mut ranges = Vec::with_capacity(body.len() + 1);
-        ranges.push(source);
+        ranges.push(source.clone());
         ranges.extend(body.iter().map(|(range, _)| range.clone()));
+        if context.options.table == TableStyle::Box {
+            self.table_boxed(rows, ranges, &widths, context, source);
+            return;
+        }
         for (row, range) in rows.iter().zip(ranges) {
             let mut line = Vec::new();
             let mut offset = 0;
@@ -1104,6 +1206,26 @@ mod tests {
     }
 
     #[test]
+    fn a_host_can_keep_the_source_bullet() {
+        let style = MarkdownStyle::default();
+        let source = "- one\n- two\n";
+        let options = MarkdownOptions {
+            bullet: '-',
+            ..MarkdownOptions::default()
+        };
+        let rendered = render_with_options(source, 20, &style, &Plain, options);
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["- one", "- two"]
+        );
+        assert_eq!(rows(source, 20), ["• one", "• two"]);
+    }
+
+    #[test]
     fn a_nested_item_keeps_its_depth_and_indents_its_continuation() {
         assert_eq!(
             rows("- parent\n  - child wraps here and continues", 20),
@@ -1159,6 +1281,33 @@ mod tests {
         );
         // A block wrapped into three rows copies once, in its own source bytes.
         assert_eq!(rendered.source_of(2..5, source), "- alpha beta gamma\n");
+    }
+
+    #[test]
+    fn a_boxed_table_draws_edges_and_rules() {
+        let style = MarkdownStyle::default();
+        let options = MarkdownOptions {
+            table: TableStyle::Box,
+            ..MarkdownOptions::default()
+        };
+        let source = "| a | b |\n| --- | --- |\n| 1 | 2 |\n";
+        let rendered = render_with_options(source, 40, &style, &Plain, options);
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "┌───┬───┐",
+                "│ a │ b │",
+                "├───┼───┤",
+                "│ 1 │ 2 │",
+                "└───┴───┘"
+            ]
+        );
+        // The default keeps the lighter separator row.
+        assert_eq!(rows(source, 40), ["a │ b", "1 │ 2"]);
     }
 
     #[test]
