@@ -70,8 +70,9 @@ the draft and its caret. The application paints the preview itself through
 
 `markdown::lines` turns a document into styled rows at the width it is given.
 The subset is headings, paragraphs with inline emphasis, code and links,
-fenced code, bullet and numbered lists, blockquotes and tables; a construct it
-does not know keeps the text the author wrote. A link keeps its label, and a
+fenced code, bullet and numbered lists, blockquotes and tables; a nested list
+item keeps the depth it was written at, and a construct the renderer does not
+know keeps the text the author wrote. A link keeps its label, and a
 table narrows its widest columns until its rows fit the width. Code keeps its lines unwrapped, because wrapping
 source would move what the reader copies.
 

@@ -1,11 +1,11 @@
 //! A small Markdown renderer for terminal rows.
 //!
 //! The subset is deliberate: headings, paragraphs with inline emphasis,
-//! strikethrough and code, fenced code blocks, bullet and numbered lists, and
-//! blockquotes. A backslash shows the marker characters the inline styles use
-//! as text, and a code span keeps its content literal. A construct the renderer
-//! does not know stays as the text the author wrote, so nothing disappears
-//! while the rest of the document keeps its shape.
+//! strikethrough and code, fenced code blocks, bullet and numbered lists that
+//! keep a nested item's depth, and blockquotes. A backslash shows the marker
+//! characters the inline styles use as text, and a code span keeps its content
+//! literal. A construct the renderer does not know stays as the text the author
+//! wrote, so nothing disappears while the rest of the document keeps its shape.
 //!
 //! A line renders to [`Line`]s that any Ratatui surface can paint, and a
 //! paragraph wraps at the width it is given. Colors come from [`MarkdownStyle`]
@@ -237,9 +237,14 @@ pub fn render_with(
         }
         if let Some(item) = list_item(line) {
             let marker = if item.separator.is_empty() {
-                "• ".to_owned()
+                format!("{}• ", " ".repeat(item.indent))
             } else {
-                format!("{}{} ", item.marker, item.separator)
+                format!(
+                    "{}{}{} ",
+                    " ".repeat(item.indent),
+                    item.marker,
+                    item.separator
+                )
             };
             rendered.block(&marker, item.content, width, style.text, style, range);
             continue;
@@ -287,6 +292,9 @@ fn heading(line: &str) -> Option<&str> {
 }
 
 struct ListItem<'a> {
+    /// Columns the item is indented by, which is how a nested list keeps its
+    /// depth when the rows are painted.
+    indent: usize,
     marker: &'a str,
     separator: &'a str,
     content: &'a str,
@@ -294,11 +302,13 @@ struct ListItem<'a> {
 
 fn list_item(line: &str) -> Option<ListItem<'_>> {
     let trimmed = line.trim_start();
+    let indent = visible_width(&line[..line.len() - trimmed.len()]);
     if ['-', '*', '+']
         .into_iter()
         .any(|marker| trimmed.starts_with(&format!("{marker} ")))
     {
         return Some(ListItem {
+            indent,
             marker: "",
             separator: "",
             content: &trimmed[2..],
@@ -307,6 +317,7 @@ fn list_item(line: &str) -> Option<ListItem<'_>> {
     let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 && trimmed[digits..].starts_with(". ") {
         return Some(ListItem {
+            indent,
             marker: &trimmed[..digits],
             separator: ".",
             content: &trimmed[digits + 2..],
@@ -661,6 +672,18 @@ mod tests {
         assert!(styled("b", Modifier::BOLD));
         assert!(styled("d", Modifier::ITALIC));
         assert!(styled("e", Modifier::DIM));
+    }
+
+    #[test]
+    fn a_nested_item_keeps_its_depth_and_indents_its_continuation() {
+        assert_eq!(
+            rows("- parent\n  - child wraps here and continues", 20),
+            ["• parent", "  • child wraps here", "    and continues"]
+        );
+        assert_eq!(
+            rows("1. parent\n   1. child", 20),
+            ["1. parent", "   1. child"]
+        );
     }
 
     #[test]
