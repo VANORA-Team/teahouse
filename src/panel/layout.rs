@@ -15,7 +15,7 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    fn ceiling(self) -> usize {
+    pub(super) fn ceiling(self) -> usize {
         self.max
             .map_or(usize::MAX, |max| usize::from(max.max(self.min)))
     }
@@ -264,6 +264,29 @@ struct CachedLayout {
 }
 
 impl Spacing {
+    /// Widths the children will actually receive during painting.
+    ///
+    /// Measurement must use these widths rather than the container's full
+    /// width, otherwise a wrapped child in a row reserves too few rows.
+    pub(super) fn child_widths(
+        &self,
+        direction: Direction,
+        children: &[Widget],
+        width: u16,
+    ) -> Vec<u16> {
+        let width = width
+            .saturating_sub(self.padding.left)
+            .saturating_sub(self.padding.right);
+        if matches!(direction, Direction::Vertical) {
+            return vec![width; children.len()];
+        }
+        self.allocate(direction, children, usize::from(width), false)
+            .lengths
+            .iter()
+            .map(|length| (*length).min(u16::MAX as usize) as u16)
+            .collect()
+    }
+
     pub(super) fn invalidate(&mut self) {
         *self.cache.get_mut().unwrap() = None;
     }

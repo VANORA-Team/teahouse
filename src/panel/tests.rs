@@ -567,6 +567,76 @@ fn a_control_reports_the_rows_it_needs_for_its_width() {
     assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "X");
 }
 
+#[test]
+fn horizontal_wrap_measures_children_at_their_allocated_widths() {
+    let mut panel = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::row(vec![
+            Widget::text("aaaa bbbb").wrap(),
+            Widget::text("cccc dddd").wrap(),
+        ]),
+    ));
+    paint(&mut panel, 10, 1);
+    panel.dispatch(&key(KeyCode::PageDown));
+    let screen = paint(&mut panel, 10, 1);
+    assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "b");
+    assert_eq!(screen.backend().buffer()[(5, 0)].symbol(), "d");
+}
+
+#[test]
+fn a_measurement_returning_none_restores_the_default_height() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Measurement {
+        enabled: Arc<AtomicBool>,
+        wake: Option<ComponentWake>,
+    }
+
+    impl Component for Measurement {
+        fn mounted(&mut self, wake: ComponentWake) {
+            self.wake = Some(wake);
+        }
+
+        fn measure(&mut self, _: u16) -> Option<u16> {
+            self.enabled.load(Ordering::Acquire).then_some(3)
+        }
+
+        fn render(&mut self, _: &mut Frame<'_>, _: &ComponentContext<'_>) {}
+    }
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let view = |enabled: Arc<AtomicBool>| {
+        Widget::scroll(
+            "scroll",
+            Widget::column(vec![
+                Widget::component(
+                    "measure",
+                    Measurement {
+                        enabled,
+                        wake: None,
+                    },
+                ),
+                Widget::text("after"),
+            ]),
+        )
+    };
+    let mut panel = Panel::new(view(Arc::clone(&enabled)));
+    paint(&mut panel, 10, 2);
+    let wake = panel
+        .component_mut::<Measurement>("measure")
+        .unwrap()
+        .wake
+        .clone()
+        .unwrap();
+    enabled.store(false, Ordering::Release);
+    assert!(wake.remeasure());
+    let screen = paint(&mut panel, 10, 2);
+    assert_eq!(screen.backend().buffer()[(0, 1)].symbol(), "a");
+}
+
 // A control taller than its scrolling viewport maps a press to the row of its
 // own content that the pointer covers.
 #[test]

@@ -380,6 +380,7 @@ impl Widget {
     /// its tallest child, so its children are measured at the row's own width
     /// and the share each one ends up with is left to layout.
     fn measure_rows(&self, width: u16, components: &mut HashMap<String, ComponentState>) {
+        let width = width.min(self.width.ceiling().min(u16::MAX as usize) as u16);
         if self.wrap
             && let Kind::Text(text) = &self.kind
         {
@@ -394,16 +395,29 @@ impl Widget {
             let rows = usize::from(rows(width)).max(1);
             self.reported_rows.store(rows, Ordering::Release);
         }
-        if let Kind::Custom { id, .. } = &self.kind
-            && let Some(rows) = components
+        if let Kind::Custom { id, .. } = &self.kind {
+            let measured = components
                 .get_mut(id)
                 .and_then(|state| state.custom.as_mut())
-                .and_then(|mounted| mounted.measure(width))
-        {
-            self.reported_rows
-                .store(usize::from(rows).max(1), Ordering::Release);
+                .and_then(|mounted| mounted.measure(width));
+            if let Some(rows) = measured {
+                self.reported_rows
+                    .store(usize::from(rows).max(1), Ordering::Release);
+            } else if self.rows_for.is_none() {
+                // None means the control no longer needs a custom height. Do
+                // not leave the previous measurement pinned in the widget.
+                self.reported_rows.store(1, Ordering::Release);
+            }
         }
-        for child in self.children() {
+        let widths = match &self.kind {
+            Kind::Container {
+                direction,
+                children,
+                spacing,
+            } => spacing.child_widths(*direction, children, width),
+            _ => vec![width; self.children().len()],
+        };
+        for (child, width) in self.children().iter().zip(widths) {
             child.measure_rows(width, components);
         }
     }
