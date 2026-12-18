@@ -184,7 +184,10 @@ dragged, and `text` copies it through `row_text`: the first row runs from the
 anchor column, the rows between come whole, the last stops at the cursor, a
 column past a short line clamps, and the same range drawn backwards copies the
 same text. Because a selection names rows rather than the window that showed
-them, it survives scrolling and re-layout.
+them, it survives scrolling and re-layout. `spans` gives the columns it covers
+in each row, in the same character units a copy uses, and `paint` marks those
+cells in a buffer for the window and offset a scrolled caller already tracks,
+clipping to the window's rectangle.
 
 ## Bind a view to a value
 

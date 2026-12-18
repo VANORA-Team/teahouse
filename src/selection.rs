@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
 use crate::document::Document;
 
 /// The text a reader selected between two points of a laid-out document.
@@ -88,6 +90,59 @@ impl Selection {
         lines.join("\n")
     }
 
+    /// The columns the selection highlights, one entry per row it touches.
+    ///
+    /// The columns count characters of the row's plain text, the same unit
+    /// [`Selection::text`] copies in, so a highlight and a copy agree.
+    pub fn spans(&self, document: &mut Document, width: u16) -> Vec<(usize, Range<usize>)> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let (start, end) = self.ordered();
+        let mut spans = Vec::new();
+        for row in start.0..=end.0 {
+            let Some(text) = document.row_text(row, width) else {
+                break;
+            };
+            let len = text.chars().count();
+            let from = if row == start.0 { start.1.min(len) } else { 0 };
+            let to = if row == end.0 { end.1.min(len) } else { len };
+            spans.push((row, from.min(to)..to));
+        }
+        spans
+    }
+
+    /// Paint the selection over the rows a window shows.
+    ///
+    /// `window` is where the viewport sits and `offset` is the document row it
+    /// starts at, which is what a scrolled caller already tracks; rows outside
+    /// the window are left alone. Columns are clipped to the window, so a
+    /// wrapped row never writes past its rectangle.
+    pub fn paint(
+        &self,
+        document: &mut Document,
+        width: u16,
+        window: Rect,
+        offset: usize,
+        buffer: &mut Buffer,
+        style: Style,
+    ) {
+        for (row, columns) in self.spans(document, width) {
+            if row < offset || row >= offset + usize::from(window.height) {
+                continue;
+            }
+            let y = window.y + u16::try_from(row - offset).unwrap_or_default();
+            for column in columns {
+                let x = window
+                    .x
+                    .saturating_add(u16::try_from(column).unwrap_or(u16::MAX));
+                if x < window.right() {
+                    buffer[(x, y)].set_style(style);
+                }
+            }
+        }
+    }
+
     /// The two ends sorted, earliest first.
     fn ordered(&self) -> ((usize, usize), (usize, usize)) {
         if self.anchor <= self.cursor {
@@ -147,5 +202,95 @@ mod tests {
 
         selection.extend(0, 0);
         assert_eq!(selection.rows(), 0..2);
+    }
+
+    // The columns a highlight covers are the columns a copy takes, so the two
+    // cannot drift apart when a row is short or the ends are drawn backwards.
+    #[test]
+    fn a_selection_highlights_the_same_columns_it_copies() {
+        let mut document = document();
+        let mut selection = Selection::new(0, 1);
+        selection.extend(2, 19);
+        assert_eq!(
+            selection.spans(&mut document, 40),
+            vec![(0, 1..11), (1, 0..11), (2, 0..5)]
+        );
+
+        let mut backwards = Selection::new(2, 19);
+        backwards.extend(0, 1);
+        assert_eq!(
+            backwards.spans(&mut document, 40),
+            vec![(0, 1..11), (1, 0..11), (2, 0..5)]
+        );
+
+        assert!(Selection::new(1, 2).spans(&mut document, 40).is_empty());
+    }
+
+    #[test]
+    fn painting_marks_the_window_cells_the_selection_covers() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+
+        let mut document = document();
+        let mut selection = Selection::new(0, 2);
+        selection.extend(0, 5);
+        let window = Rect::new(1, 1, 12, 2);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 16, 4));
+        let mark = Style::default().fg(Color::Red);
+
+        selection.paint(&mut document, 40, window, 0, &mut buffer, mark);
+        for x in 3..6 {
+            assert_eq!(buffer[(x, 1)].style().fg, Some(Color::Red), "column {x}");
+        }
+        assert_ne!(
+            buffer[(2, 1)].style().fg,
+            Some(Color::Red),
+            "before the anchor"
+        );
+        assert_ne!(
+            buffer[(6, 1)].style().fg,
+            Some(Color::Red),
+            "after the cursor"
+        );
+
+        // A window narrower than the highlight clips it.
+        let mut clipped = Buffer::empty(Rect::new(0, 0, 16, 4));
+        selection.paint(
+            &mut document,
+            40,
+            Rect::new(1, 1, 3, 1),
+            0,
+            &mut clipped,
+            mark,
+        );
+        assert_eq!(clipped[(3, 1)].style().fg, Some(Color::Red), "inside");
+        assert_ne!(
+            clipped[(4, 1)].style().fg,
+            Some(Color::Red),
+            "past the window's right edge"
+        );
+
+        // A one-row window shows one document row: offset 0 shows row 0,
+        // whose highlight runs across the window, and offset 1 shows row 1,
+        // which stops at its second column.
+        let narrow = Rect::new(1, 1, 12, 1);
+        let mut tall = Selection::new(0, 0);
+        tall.extend(1, 2);
+
+        let mut top = Buffer::empty(Rect::new(0, 0, 16, 4));
+        tall.paint(&mut document, 40, narrow, 0, &mut top, mark);
+        assert_eq!(top[(5, 1)].style().fg, Some(Color::Red), "row 0 is showing");
+
+        let mut scrolled = Buffer::empty(Rect::new(0, 0, 16, 4));
+        tall.paint(&mut document, 40, narrow, 1, &mut scrolled, mark);
+        assert_eq!(
+            scrolled[(1, 1)].style().fg,
+            Some(Color::Red),
+            "row 1 starts at the window top"
+        );
+        assert_ne!(
+            scrolled[(5, 1)].style().fg,
+            Some(Color::Red),
+            "row 1 stops at its cursor column"
+        );
     }
 }
