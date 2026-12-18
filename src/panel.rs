@@ -106,6 +106,7 @@ pub struct Widget {
     /// The rows this widget last reported for a width; zero until it is measured.
     reported_rows: AtomicUsize,
     wrap: bool,
+    shrink: u16,
     rows_for: Option<Arc<dyn Fn(u16) -> u16 + Send + Sync>>,
 }
 
@@ -211,6 +212,7 @@ impl Widget {
             role: Role::Inherit,
             reported_rows: AtomicUsize::new(0),
             wrap: false,
+            shrink: 0,
             rows_for: None,
         }
     }
@@ -287,6 +289,16 @@ impl Widget {
     /// weight. The smallest weight is one. This overrides a previous `length`.
     pub fn grow(mut self, weight: u16) -> Self {
         self.size = Size::Grow(weight.max(1));
+        self
+    }
+
+    /// Share a container's shortfall in proportion to this child's length.
+    ///
+    /// A row or column that cannot fit its fixed children cuts the ones with a
+    /// shrink weight, keeping each at its minimum. Children without a weight
+    /// are clipped in order as before, so the default leaves layouts alone.
+    pub fn shrink(mut self, weight: u16) -> Self {
+        self.shrink = weight;
         self
     }
 

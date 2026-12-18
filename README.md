@@ -193,7 +193,9 @@ let status = Widget::reactive(move || {
   middle or bottom; the default stretches every child to the row's height.
   `justify` spreads the space fixed children leave over: `Center`, `End`,
   `SpaceBetween` and `SpaceAround` offset or separate them, and `Start` keeps
-  them together at the beginning.
+  them together at the beginning. When the fixed children do not fit, `shrink`
+  gives a child a share of the shortfall and keeps it at its minimum; children
+  without a weight are still clipped in order.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
   cycle through visible controls. The focused control handles editing and
   navigation. The panel emits change, selection, submit, and cancel events.

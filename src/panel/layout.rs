@@ -167,6 +167,8 @@ impl Widget {
             },
         };
         slot.length = limits.constrain(slot.length);
+        slot.shrink = u64::from(self.shrink);
+        slot.floor = usize::from(limits.min);
         slot.cap = if slot.weight == 0 {
             slot.length
         } else {
@@ -226,6 +228,8 @@ struct Slot {
     length: usize,
     cap: usize,
     weight: u64,
+    shrink: u64,
+    floor: usize,
 }
 
 impl Slot {
@@ -234,6 +238,8 @@ impl Slot {
             length,
             cap: length,
             weight: 0,
+            shrink: 0,
+            floor: 0,
         }
     }
 
@@ -242,6 +248,8 @@ impl Slot {
             length: 0,
             cap: usize::MAX,
             weight: weight.into(),
+            shrink: 0,
+            floor: 0,
         }
     }
 }
@@ -368,6 +376,27 @@ impl Spacing {
             .iter()
             .map(|child| child.allocation(direction, intrinsic))
             .collect();
+        // Children with a shrink weight give up the shortfall before the rest
+        // is clipped in order, each keeping its own minimum.
+        let gaps = children.len().saturating_sub(1);
+        let requested: usize = slots.iter().map(|slot| slot.length).sum();
+        let deficit = (requested + usize::from(self.gap) * gaps).saturating_sub(capacity);
+        let shares: u64 = slots
+            .iter()
+            .map(|slot| slot.shrink * slot.length as u64)
+            .sum();
+        if deficit > 0 && shares > 0 {
+            let mut remainder = 0u64;
+            for slot in slots.iter_mut().filter(|slot| slot.shrink > 0) {
+                let weight = slot.shrink * slot.length as u64;
+                let numerator = deficit as u64 * weight + remainder;
+                remainder = numerator % shares;
+                let room = slot.length.saturating_sub(slot.floor);
+                slot.length -= usize::try_from(numerator / shares)
+                    .unwrap_or(usize::MAX)
+                    .min(room);
+            }
+        }
         let mut free = slots
             .iter()
             .fold(capacity, |n, slot| n.saturating_sub(slot.length));

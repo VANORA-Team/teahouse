@@ -573,6 +573,36 @@ fn a_scrolled_control_maps_screen_rows_to_its_content() {
     );
 }
 
+// A container that cannot fit its fixed children cuts the ones that shrink,
+// and leaves the others clipped in order as before.
+#[test]
+fn shrunk_children_share_the_shortfall_and_keep_their_minimum() {
+    for (shrink, columns) in [
+        (0, [Some(0), Some(6), None]),
+        (1, [Some(0), Some(4), Some(7)]),
+    ] {
+        let child = |text: &'static str| Widget::text(text).length(6).shrink(shrink);
+        let mut panel = Panel::new(Widget::row(vec![child("a"), child("b"), child("c")]));
+        let screen = paint(&mut panel, 10, 1);
+        let buffer = screen.backend().buffer();
+        for (symbol, column) in ["a", "b", "c"].into_iter().zip(columns) {
+            let Some(column) = column else {
+                continue;
+            };
+            assert_eq!(buffer[(column, 0)].symbol(), symbol, "shrink {shrink}");
+        }
+    }
+
+    // A minimum holds even when the shortfall would cut further.
+    let mut floor = Panel::new(Widget::row(vec![
+        Widget::text("a").length(6).shrink(1).min_width(5),
+        Widget::text("b").length(6).shrink(1),
+    ]));
+    let screen = paint(&mut floor, 8, 1);
+    assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "a");
+    assert_eq!(screen.backend().buffer()[(5, 0)].symbol(), "b");
+}
+
 // Fixed children leave space over, and justify decides where it goes.
 #[test]
 fn justify_distributes_the_space_fixed_children_leave() {
