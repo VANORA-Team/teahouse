@@ -161,7 +161,8 @@ pub fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
-/// Break `line` into rows of at most `width` columns.
+/// Break `line` into rows of at most `width` columns. An empty logical line
+/// produces one blank row.
 ///
 /// A row breaks at its last space, which the wrap drops, so words stay whole
 /// when they fit. A word longer than the row is broken between graphemes, and
@@ -198,6 +199,11 @@ fn tagged_rows<T: Clone>(
         for grapheme in span.content.graphemes(true) {
             graphemes.push((grapheme.to_owned(), style));
         }
+    }
+    // Wrapping an empty logical line still produces its one blank screen row.
+    // Keeping this here also covers tagged wrapping, whose tags are empty too.
+    if graphemes.is_empty() {
+        return vec![(Line::default(), Vec::new())];
     }
     row_ranges(&graphemes, width)
         .into_iter()
@@ -313,6 +319,18 @@ mod tests {
                 "mismatch for {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn empty_input_keeps_one_row_for_plain_and_tagged_wraps() {
+        let plain = wrap_line(&Line::raw(""), 10);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].to_string(), "");
+
+        let tagged = wrap_tagged::<()>(&Line::raw(""), 10, &[]);
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].0.to_string(), "");
+        assert!(tagged[0].1.is_empty());
     }
 
     #[test]
