@@ -250,7 +250,10 @@ let status = Widget::reactive(move || {
 - `Completion::new(items)` lists candidates for an input. Enter and Tab submit
   the selected one as `PanelEvent::Submitted`, the arrows and page keys move the
   selection and the list keeps it in view, and a click selects a row. While it
-  has candidates it takes Tab before the panel's focus cycle.
+  has candidates it takes Tab before the panel's focus cycle. `filter(query)`
+  keeps the labels that contain the query without case and leaves the selection
+  on the same candidate while it still matches, so a host can drive it straight
+  from an input; a host that ranks matches itself reorders `set_items` instead.
 - `VirtualList::new(len, source)` requests `VirtualItem`s by index and width.
   Supply a line per display row. The list retains the top index and line as
   its scroll anchor. Call `set_len` for tail changes, `invalidate_item` after
