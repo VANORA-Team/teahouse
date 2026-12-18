@@ -1,9 +1,11 @@
 //! A small Markdown renderer for terminal rows.
 //!
-//! The subset is deliberate: headings, paragraphs with inline emphasis and
-//! code, fenced code blocks, bullet and numbered lists, and blockquotes. A
-//! construct the renderer does not know stays as the text the author wrote, so
-//! nothing disappears while the rest of the document keeps its shape.
+//! The subset is deliberate: headings, paragraphs with inline emphasis,
+//! strikethrough and code, fenced code blocks, bullet and numbered lists, and
+//! blockquotes. A backslash shows the marker characters the inline styles use
+//! as text, and a code span keeps its content literal. A construct the renderer
+//! does not know stays as the text the author wrote, so nothing disappears
+//! while the rest of the document keeps its shape.
 //!
 //! A line renders to [`Line`]s that any Ratatui surface can paint, and a
 //! paragraph wraps at the width it is given. Colors come from [`MarkdownStyle`]
@@ -30,6 +32,8 @@ pub struct MarkdownStyle {
     pub heading: Style,
     pub emphasis: Style,
     pub strong: Style,
+    /// Struck-through text.
+    pub strike: Style,
     /// Inline code and fenced code.
     pub code: Style,
     /// Blockquote text.
@@ -45,6 +49,7 @@ impl Default for MarkdownStyle {
             heading: Style::default().add_modifier(Modifier::BOLD),
             emphasis: Style::default().add_modifier(Modifier::ITALIC),
             strong: Style::default().add_modifier(Modifier::BOLD),
+            strike: Style::default().add_modifier(Modifier::CROSSED_OUT),
             code: Style::default().add_modifier(Modifier::DIM),
             quote: Style::default().add_modifier(Modifier::DIM),
             marker: Style::default().add_modifier(Modifier::DIM),
@@ -466,16 +471,68 @@ impl Rendered {
     }
 }
 
+/// The character a leading backslash in `rest` escapes, when the inline
+/// markers would otherwise read it.
+///
+/// A backslash before any other character keeps both characters as written, so
+/// a path such as `C:\temp` needs no escaping beyond `\\`.
+fn escaped(rest: &str) -> Option<char> {
+    let character = rest.strip_prefix('\\')?.chars().next()?;
+    matches!(character, '\\' | '*' | '_' | '`' | '~').then_some(character)
+}
+
+/// The byte index of the first `marker` in `text` that no backslash escapes.
+fn find_marker(text: &str, marker: &str) -> Option<usize> {
+    let mut index = 0;
+    while let Some(rest) = text.get(index..) {
+        if rest.starts_with(marker) {
+            return Some(index);
+        }
+        index += match escaped(rest) {
+            Some(character) => 1 + character.len_utf8(),
+            None => rest.chars().next()?.len_utf8(),
+        };
+    }
+    None
+}
+
+/// `text` with its backslash escapes resolved and other backslashes kept.
+fn unescape(text: &str) -> String {
+    let mut plain = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match escaped(rest) {
+            Some(character) => {
+                plain.push(character);
+                rest = &rest[1 + character.len_utf8()..];
+            }
+            None => {
+                let character = rest.chars().next().expect("a non-empty suffix");
+                plain.push(character);
+                rest = &rest[character.len_utf8()..];
+            }
+        }
+    }
+    plain
+}
+
 /// Split inline Markdown into styled spans.
 ///
 /// A marker without a closing partner stays as the text the author wrote, so
 /// a lone asterisk or backtick never eats the rest of the line. Emphasis does
-/// not nest: the markers inside a styled run are painted as written.
+/// not nest: the markers inside a styled run are painted as written, except
+/// that escapes resolve to the character they show. A code span keeps its
+/// content literal, escapes included, and ends at the next backtick.
 fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> {
     let mut rendered = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
     while !rest.is_empty() {
+        if let Some(character) = escaped(rest) {
+            plain.push(character);
+            rest = &rest[1 + character.len_utf8()..];
+            continue;
+        }
         // A link keeps its label; the destination is the application's to use.
         if let Some(captured) = rest.strip_prefix('[')
             && let Some(close) = captured.find("](")
@@ -484,11 +541,11 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
             if !plain.is_empty() {
                 rendered.push(Span::styled(std::mem::take(&mut plain), base));
             }
-            rendered.push(Span::styled(captured[..close].to_owned(), base));
+            rendered.push(Span::styled(unescape(&captured[..close]), base));
             rest = &captured[close + 2 + end + 1..];
             continue;
         }
-        let marker = ["**", "*", "_", "`"]
+        let marker = ["**", "~~", "*", "_", "`"]
             .into_iter()
             .find(|marker| rest.starts_with(marker));
         let Some(marker) = marker else {
@@ -498,7 +555,13 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
             continue;
         };
         rest = &rest[marker.len()..];
-        let Some(end) = rest.find(marker) else {
+        // A code span has no escapes, so its content ends at the next backtick.
+        let close = if marker == "`" {
+            rest.find(marker)
+        } else {
+            find_marker(rest, marker)
+        };
+        let Some(end) = close else {
             plain.push_str(marker);
             continue;
         };
@@ -507,10 +570,17 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
         }
         let styled = match marker {
             "**" => style.strong,
+            "~~" => style.strike,
             "`" => style.code,
             _ => style.emphasis,
         };
-        rendered.push(Span::styled(rest[..end].to_owned(), base.patch(styled)));
+        let content = &rest[..end];
+        let content = if marker == "`" {
+            content.to_owned()
+        } else {
+            unescape(content)
+        };
+        rendered.push(Span::styled(content, base.patch(styled)));
         rest = &rest[end + marker.len()..];
     }
     if !plain.is_empty() {
@@ -645,6 +715,77 @@ mod tests {
         assert_eq!(rows(source, 40), ["a │ b", "1 │ 22"]);
         // One column loses a cell so the row fits six columns.
         assert_eq!(rows(source, 5), ["a │ b", "1 │ 2"]);
+    }
+
+    #[test]
+    fn backslash_escapes_show_markers_as_text() {
+        let cases = [
+            (r"\\", "\\"),
+            (r"\*", "*"),
+            (r"\_", "_"),
+            (r"\`", "`"),
+            (r"\~", "~"),
+        ];
+        for (source, expected) in cases {
+            let rendered = lines(source, 40, &MarkdownStyle::default());
+            assert_eq!(rendered.len(), 1, "{source}");
+            let text: String = rendered[0]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(text, expected, "{source}");
+            assert!(
+                rendered[0]
+                    .spans
+                    .iter()
+                    .all(|span| span.style.add_modifier.is_empty()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backslash_before_an_ordinary_character_stays() {
+        assert_eq!(rows(r"a\qb", 40), [r"a\qb"]);
+    }
+
+    #[test]
+    fn an_escape_inside_a_code_span_stays_literal() {
+        let rendered = lines(r"`\*`", 40, &MarkdownStyle::default());
+        assert_eq!(rendered.len(), 1);
+        let text: String = rendered[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, r"\*");
+        assert!(
+            rendered[0]
+                .spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::DIM))
+        );
+    }
+
+    #[test]
+    fn strikethrough_styles_its_text() {
+        let rendered = lines("a ~~b~~ c", 40, &MarkdownStyle::default());
+        assert_eq!(rendered.len(), 1);
+        let text: String = rendered[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "a b c");
+        assert!(rendered[0].spans.iter().any(|span| {
+            span.content == "b" && span.style.add_modifier.contains(Modifier::CROSSED_OUT)
+        }));
+    }
+
+    #[test]
+    fn an_unmatched_strikethrough_stays() {
+        assert_eq!(rows("a ~~b c", 40), ["a ~~b c"]);
     }
 
     #[test]
