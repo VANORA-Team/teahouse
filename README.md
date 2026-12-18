@@ -174,7 +174,10 @@ every block; nothing else does. `with_cache_limit` bounds the rows kept between
 calls: the blocks a call lays out stay, and the least recently used ones go
 first. `row_text` reads one painted row back as plain text, which is what a copy
 or a diagnostic shows, and `find` returns the rows that contain a needle without
-case, paying for the whole document because search reads every row.
+case, paying for the whole document because search reads every row. `source_of`
+turns a row range back into the source behind it, keeping the Markdown markers a
+selection was written with, so copying a visible range yields text a user can
+paste back.
 
 ## Bind a view to a value
 

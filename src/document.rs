@@ -43,6 +43,9 @@ struct Block {
     /// The layout call that last filled `rows`, so the cache budget can keep
     /// what the current call needs and evict the rest by age.
     used: u64,
+    /// For a markdown block, the source range every row came from, so a
+    /// selection can be handed back as the Markdown the author wrote.
+    map: Option<Arc<[markdown::SourceRow]>>,
 }
 
 impl Block {
@@ -54,6 +57,51 @@ impl Block {
             rows: Arc::from(Vec::new()),
             laid_out: None,
             used: 0,
+            map: None,
+        }
+    }
+
+    /// The source behind rows `first..last` of this block.
+    ///
+    /// A text row maps to the source line it wraps, so any row of a wrapped
+    /// paragraph answers with that whole line. A markdown row answers with the
+    /// source its own render recorded, which keeps the markers the author
+    /// wrote and skips the blank rows a block introduces.
+    fn source_slice(&self, first: usize, last: usize, width: u16) -> String {
+        match self.kind {
+            BlockKind::Text => {
+                let mut row = 0;
+                let mut lines = Vec::new();
+                for line in self.source.split('\n') {
+                    let end = row + wrap_line(&Line::raw(line), usize::from(width)).len();
+                    if first < end && last > row {
+                        lines.push(line);
+                    }
+                    row = end;
+                }
+                lines.join("\n")
+            }
+            BlockKind::Markdown => {
+                let Some(map) = self.map.as_deref() else {
+                    return String::new();
+                };
+                let mut out = String::new();
+                let mut written = 0;
+                for source in map.iter().skip(first).take(last - first) {
+                    // Rows a block wrapped into repeat the same range.
+                    if source.source.is_empty() || source.source.start < written {
+                        continue;
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    if let Some(text) = self.source.get(source.source.clone()) {
+                        out.push_str(text);
+                    }
+                    written = source.source.end;
+                }
+                out
+            }
         }
     }
 
@@ -71,7 +119,9 @@ impl Block {
                 .flat_map(|line| wrap_line(&Line::raw(line), usize::from(width)))
                 .collect(),
             BlockKind::Markdown => {
-                markdown::render(&self.source, width, &MarkdownStyle::default()).lines
+                let rendered = markdown::render(&self.source, width, &MarkdownStyle::default());
+                self.map = Some(Arc::from(rendered.rows));
+                rendered.lines
             }
         };
         self.rows = Arc::from(rows);
@@ -166,6 +216,7 @@ impl Document {
             cached -= self.blocks[index].rows.len();
             self.blocks[index].rows = Arc::from(Vec::new());
             self.blocks[index].laid_out = None;
+            self.blocks[index].map = None;
         }
     }
 
@@ -348,6 +399,37 @@ impl Document {
         }
         self.enforce_cache();
         found
+    }
+
+    /// The source behind rows `rows` laid out at `width`.
+    ///
+    /// A markdown block answers with the Markdown the author wrote, which is
+    /// what copying a selection as source needs; a text block answers with the
+    /// lines those rows wrap. Blank rows contribute nothing, and a range that
+    /// crosses blocks joins their sources in document order.
+    pub fn source_of(&mut self, rows: std::ops::Range<usize>, width: u16) -> String {
+        self.begin_call();
+        let mut start = 0;
+        let mut parts = Vec::new();
+        for index in 0..self.blocks.len() {
+            self.lay(index, width);
+            let block = &self.blocks[index];
+            let end = start + block.rows.len();
+            let first = rows.start.max(start);
+            let last = rows.end.min(end);
+            if first < last {
+                let slice = block.source_slice(first - start, last - start, width);
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
+            }
+            start = end;
+            if start >= rows.end {
+                break;
+            }
+        }
+        self.enforce_cache();
+        parts.join("\n")
     }
 
     /// The index of the first row the block at `index` starts on at `width`, or
@@ -669,5 +751,31 @@ mod tests {
         assert_eq!(document.find("middle", 20), vec![1]);
         assert!(document.find("", 20).is_empty());
         assert!(document.find("missing", 20).is_empty());
+    }
+
+    #[test]
+    fn a_row_range_answers_with_the_source_behind_it() {
+        let mut document = Document::new();
+        document.push_text("alpha\nbeta");
+        document.push_markdown("# Title\n\nbody");
+        // Rows: alpha, beta, Title, blank, body.
+        assert_eq!(document.source_of(0..1, 40), "alpha");
+        assert_eq!(document.source_of(1..2, 40), "beta");
+        assert_eq!(document.source_of(2..3, 40), "# Title");
+        assert_eq!(document.source_of(3..5, 40), "body");
+        assert_eq!(document.source_of(0..3, 40), "alpha\nbeta\n# Title");
+        assert_eq!(document.source_of(4..4, 40), "");
+        assert_eq!(document.source_of(99..100, 40), "");
+    }
+
+    #[test]
+    fn a_wrapped_line_answers_with_the_whole_source_line() {
+        let mut document = Document::new();
+        document.push_text("one two three");
+        let rows = document.rows(6);
+        assert!(rows.len() > 1, "the line wrapped");
+        for row in 0..rows.len() {
+            assert_eq!(document.source_of(row..row + 1, 6), "one two three");
+        }
     }
 }
