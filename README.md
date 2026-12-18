@@ -198,6 +198,14 @@ a selection with Shift and the arrows, and copies it with `y`. The window shows
 that the highlight and the copy come from the same rows, and quitting prints the
 last copy after the terminal is restored.
 
+## Extend it
+
+`docs/extending.md` walks through the public extension points: writing a
+`Component` and choosing what it does with a key, composing a layout, replacing
+the Markdown typesetter or a fence renderer, painting a long document and its
+selection, running or joining an event loop, and checking a view without a
+terminal.
+
 ## Draw without a terminal
 
 ```sh
