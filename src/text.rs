@@ -192,8 +192,13 @@ pub fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
             end += 1;
         }
         // Break at the last space, dropping it, or at the edge of the word.
+        // A row that fills the width exactly and is followed by the space
+        // before the next word keeps the whole row; breaking at the earlier
+        // space would move a word that already fits onto the next row.
         let mut next = end;
-        if end < graphemes.len()
+        if end < graphemes.len() && graphemes[end].0 == " " {
+            next = end + 1;
+        } else if end < graphemes.len()
             && let Some(space) = space.filter(|space| *space > start)
         {
             end = space;
@@ -272,5 +277,14 @@ mod tests {
                 "mismatch for {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_row_that_fills_the_width_keeps_its_last_word() {
+        let rows: Vec<String> = wrap_line(&Line::raw("abcd efgh"), 4)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rows, ["abcd", "efgh"]);
     }
 }
