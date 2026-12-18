@@ -179,6 +179,13 @@ turns a row range back into the source behind it, keeping the Markdown markers a
 selection was written with, so copying a visible range yields text a user can
 paste back.
 
+`Selection::new(row, column)` and `extend` name the two ends of what a reader
+dragged, and `text` copies it through `row_text`: the first row runs from the
+anchor column, the rows between come whole, the last stops at the cursor, a
+column past a short line clamps, and the same range drawn backwards copies the
+same text. Because a selection names rows rather than the window that showed
+them, it survives scrolling and re-layout.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.

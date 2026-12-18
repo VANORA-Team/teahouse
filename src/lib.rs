@@ -10,6 +10,7 @@ pub mod markdown;
 pub mod overlay;
 pub mod paint;
 pub mod panel;
+pub mod selection;
 pub mod terminal_io;
 pub mod text;
 pub mod theme;
@@ -29,6 +30,7 @@ pub use panel::{
     Justify, ListItem, ListSelection, Memo, Panel, PanelEvent, Signal, Widget,
 };
 pub use ratatui;
+pub use selection::Selection;
 pub use terminal_io::{
     ScreenMode, TerminalEffects, TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession,
     TerminationSignal,
