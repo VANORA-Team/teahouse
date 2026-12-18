@@ -4,6 +4,7 @@ pub mod capabilities;
 pub mod editor;
 pub mod frame;
 pub mod main_screen;
+pub mod markdown;
 pub mod overlay;
 pub mod paint;
 pub mod panel;
@@ -17,6 +18,7 @@ pub use capabilities::{ColorDepth, TerminalCapabilities};
 pub use crossterm;
 pub use editor::Editor;
 pub use frame::FrameClock;
+pub use markdown::{MarkdownStyle, lines as markdown_lines};
 pub use overlay::{Overlay, OverlayId, OverlayStack};
 pub use panel::{
     Align, Component, ComponentAddress, ComponentContext, ComponentResult, ComponentWake, Dispatch,

@@ -65,6 +65,24 @@ cargo run --locked --example panes
 the draft and its caret. The application paints the preview itself through
 `Widget::surface`, so the same tree can show any Ratatui widget. Esc quits.
 
+## Render Markdown
+
+`markdown::lines` turns a document into styled rows at the width it is given.
+The subset is headings, paragraphs with inline emphasis and code, fenced code,
+bullet and numbered lists, and blockquotes; a construct it does not know keeps
+the text the author wrote. Code keeps its lines unwrapped, because wrapping
+source would move what the reader copies.
+
+```rust
+use teahouse::markdown::{self, MarkdownStyle};
+
+let rows = markdown::lines("# Notes\n\n- first\n- second\n", 40, &MarkdownStyle::default());
+```
+
+`MarkdownStyle` sets the style of each part, so an application keeps its own
+palette. Paint the rows with any Ratatui widget, or hand them to
+`Widget::text(rows)` once they fit the space.
+
 ## Bind a view to a value
 
 A `Signal` can update one part of a panel while another holds an unsent draft.

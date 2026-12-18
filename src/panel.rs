@@ -20,7 +20,10 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{Role, Theme, text::grapheme_width};
+use crate::{
+    Role, Theme,
+    text::{grapheme_width, wrap_line},
+};
 
 mod component;
 use component::Mounted;
@@ -1412,64 +1415,6 @@ impl Painter<'_, '_> {
         self.frame.buffer_mut().set_style(area, style);
         self.frame.render_widget(line, area);
     }
-}
-
-/// Break `line` into rows of at most `width` columns.
-///
-/// A row breaks at its last space, which the wrap drops, so words stay whole
-/// when they fit. A word longer than the row is broken between graphemes, and
-/// a grapheme wider than the row still takes a row of its own.
-fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    let mut graphemes: Vec<(String, Style)> = Vec::new();
-    for span in &line.spans {
-        let style = line.style.patch(span.style);
-        for grapheme in span.content.graphemes(true) {
-            graphemes.push((grapheme.to_owned(), style));
-        }
-    }
-    let mut rows = Vec::new();
-    let mut start = 0;
-    while start < graphemes.len() {
-        let mut columns = 0;
-        let mut end = start;
-        let mut space = None;
-        while end < graphemes.len() {
-            let (text, _) = &graphemes[end];
-            let cells = grapheme_width(text);
-            if columns + cells > width {
-                break;
-            }
-            if text == " " {
-                space = Some(end);
-            }
-            columns += cells;
-            end += 1;
-        }
-        // Break at the last space, dropping it, or at the edge of the word.
-        let mut next = end;
-        if end < graphemes.len()
-            && let Some(space) = space.filter(|space| *space > start)
-        {
-            end = space;
-            next = space + 1;
-        }
-        if end == start {
-            end = start + 1;
-            next = end;
-        }
-        rows.push(Line::from(
-            graphemes[start..end]
-                .iter()
-                .map(|(text, style)| Span::styled(text.clone(), *style))
-                .collect::<Vec<_>>(),
-        ));
-        start = next;
-    }
-    if rows.is_empty() {
-        rows.push(Line::default());
-    }
-    rows
 }
 
 fn single_line(text: &str) -> String {
