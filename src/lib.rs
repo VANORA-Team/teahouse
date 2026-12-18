@@ -1,6 +1,7 @@
 //! A terminal runtime and component toolkit for Ratatui and Crossterm applications.
 
 pub mod capabilities;
+pub mod completion;
 pub mod editor;
 pub mod frame;
 pub mod main_screen;
@@ -15,6 +16,7 @@ pub mod transcript;
 pub mod virtual_list;
 
 pub use capabilities::{ColorDepth, TerminalCapabilities};
+pub use completion::Completion;
 pub use crossterm;
 pub use editor::Editor;
 pub use frame::FrameClock;
