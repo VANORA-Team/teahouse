@@ -130,6 +130,43 @@ fn clipped_focus_pauses_editing_until_visible_again() {
     assert_eq!(panel.route(&key(KeyCode::Char('x'))), Dispatch::Ignored);
 }
 
+// A dialog that stays mounted takes Tab while the panel selects its group,
+// and an unknown group leaves the whole panel cycling.
+#[test]
+fn a_focus_group_confines_tab_to_its_controls() {
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::input("outside", ""),
+        Widget::column(vec![
+            Widget::input("first", ""),
+            Widget::input("second", ""),
+        ])
+        .focus_group("dialog"),
+        Widget::input("after", ""),
+    ]));
+    paint(&mut panel, 10, 4);
+    assert_eq!(panel.focused(), Some("outside"));
+
+    panel.set_focus_group(Some("dialog"));
+    assert_eq!(panel.focused(), Some("first"), "focus enters the group");
+    assert_eq!(panel.dispatch(&key(KeyCode::Tab)), None);
+    assert_eq!(panel.focused(), Some("second"));
+    assert_eq!(panel.dispatch(&key(KeyCode::Tab)), None);
+    assert_eq!(panel.focused(), Some("first"), "and wraps inside it");
+
+    // A name no control carries cannot trap the keys.
+    panel.set_focus_group(Some("missing"));
+    panel.dispatch(&key(KeyCode::Tab));
+    assert_eq!(panel.focused(), Some("second"));
+
+    panel.set_focus_group(None);
+    panel.dispatch(&key(KeyCode::Tab));
+    assert_eq!(
+        panel.focused(),
+        Some("after"),
+        "clearing restores the panel"
+    );
+}
+
 // A control that offers Tab to its own list keeps focus while the list is
 // open, and leaves the panel's cycle to every other key.
 #[test]

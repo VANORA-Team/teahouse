@@ -110,6 +110,7 @@ pub struct Widget {
     reported_rows: AtomicUsize,
     wrap: bool,
     shrink: u16,
+    focus_group: Option<String>,
     rows_for: Option<Arc<dyn Fn(u16) -> u16 + Send + Sync>>,
 }
 
@@ -216,6 +217,7 @@ impl Widget {
             reported_rows: AtomicUsize::new(0),
             wrap: false,
             shrink: 0,
+            focus_group: None,
             rows_for: None,
         }
     }
@@ -292,6 +294,17 @@ impl Widget {
     /// weight. The smallest weight is one. This overrides a previous `length`.
     pub fn grow(mut self, weight: u16) -> Self {
         self.size = Size::Grow(weight.max(1));
+        self
+    }
+
+    /// Limit Tab navigation to this subtree while the panel selects the group.
+    ///
+    /// A dialog that stays mounted under a modal page can take the keys this
+    /// way: `Panel::set_focus_group` cycles only through the named subtrees and
+    /// leaves the rest reachable by [`Panel::focus`]. Groups nest by the
+    /// nearest ancestor, since the first one a control meets is its own.
+    pub fn focus_group(mut self, group: impl Into<String>) -> Self {
+        self.focus_group = Some(group.into());
         self
     }
 
@@ -483,6 +496,8 @@ struct ComponentState {
     visible: bool,
     path: Vec<usize>,
     custom: Option<Box<Mounted>>,
+    /// The nearest focus group the control sits in, when it is mounted under one.
+    group: Option<String>,
     /// The measurement epoch and width a scroll region laid its content out at.
     measured_at: Option<(u64, u16)>,
 }
@@ -499,6 +514,7 @@ impl ComponentState {
             visible: true,
             path: Vec::new(),
             custom: None,
+            group: None,
             measured_at: None,
         }
     }
@@ -583,6 +599,7 @@ pub struct Panel {
     components: HashMap<String, ComponentState>,
     focus_order: Vec<String>,
     focus: Option<String>,
+    focus_group: Option<String>,
     hits: Vec<Hit>,
     theme: Theme,
     capture: Option<ComponentAddress>,
@@ -597,6 +614,7 @@ impl Panel {
             components: HashMap::new(),
             focus_order: Vec::new(),
             focus: None,
+            focus_group: None,
             hits: Vec::new(),
             theme: Theme::default(),
             capture: None,
@@ -635,17 +653,28 @@ impl Panel {
     }
 
     fn mount_tree(&mut self, replaced: bool) -> bool {
+        // What a walk carries between widgets: the invalidation it refreshes
+        // bindings against and the per-panel state it fills.
+        struct Walk<'a> {
+            invalidation: &'a Arc<Invalidation>,
+            order: &'a mut Vec<String>,
+            states: &'a mut HashMap<String, ComponentState>,
+            visited: &'a mut HashSet<String>,
+        }
+
         fn visit(
             widget: &mut Widget,
-            invalidation: &Arc<Invalidation>,
             mut replaced: bool,
-            order: &mut Vec<String>,
-            states: &mut HashMap<String, ComponentState>,
-            visited: &mut HashSet<String>,
+            walk: &mut Walk<'_>,
             path: &mut Vec<usize>,
+            group: Option<&str>,
         ) -> bool {
+            let group = widget
+                .focus_group
+                .clone()
+                .or_else(|| group.map(str::to_owned));
             if let Kind::Bound { refresh, body } = &mut widget.kind
-                && let Some(next) = refresh(invalidation)
+                && let Some(next) = refresh(walk.invalidation)
             {
                 **body = next;
                 replaced = true;
@@ -653,17 +682,19 @@ impl Panel {
             if let Some((id, kind)) = widget.interactive() {
                 assert!(!id.is_empty(), "panel component id must be non-empty");
                 assert!(
-                    visited.insert(id.to_owned()),
+                    walk.visited.insert(id.to_owned()),
                     "duplicate panel component id: {id}"
                 );
-                order.push(id.to_owned());
-                let state = states
+                walk.order.push(id.to_owned());
+                let state = walk
+                    .states
                     .entry(id.to_owned())
                     .or_insert_with(|| ComponentState::new(kind));
                 if state.kind != kind {
                     *state = ComponentState::new(kind);
                 }
                 state.path.clone_from(path);
+                state.group.clone_from(&group);
                 if replaced && kind == Interactive::List {
                     state.follow_selection = true;
                 }
@@ -671,17 +702,17 @@ impl Panel {
             if let Kind::Custom { id, pending, .. } = &mut widget.kind
                 && let Some(control) = pending.take()
             {
-                let slot = &mut states.get_mut(id).expect("mounted control").custom;
+                let slot = &mut walk.states.get_mut(id).expect("mounted control").custom;
                 if let Some(mounted) = slot {
                     mounted.update(control);
                 } else {
-                    *slot = Some(Box::new(Mounted::new(control, invalidation)));
+                    *slot = Some(Box::new(Mounted::new(control, walk.invalidation)));
                 }
             }
             let mut changed = replaced;
             for (index, child) in widget.children_mut().iter_mut().enumerate() {
                 path.push(index);
-                changed |= visit(child, invalidation, replaced, order, states, visited, path);
+                changed |= visit(child, replaced, walk, path, group.as_deref());
                 path.pop();
             }
             if changed && let Kind::Container { spacing, .. } = &mut widget.kind {
@@ -692,15 +723,13 @@ impl Panel {
 
         self.focus_order.clear();
         let mut visited = HashSet::new();
-        let changed = visit(
-            &mut self.root,
-            &self.invalidation,
-            replaced,
-            &mut self.focus_order,
-            &mut self.components,
-            &mut visited,
-            &mut Vec::new(),
-        );
+        let mut walk = Walk {
+            invalidation: &self.invalidation,
+            order: &mut self.focus_order,
+            states: &mut self.components,
+            visited: &mut visited,
+        };
+        let changed = visit(&mut self.root, replaced, &mut walk, &mut Vec::new(), None);
         self.components.retain(|id, _| visited.contains(id));
         if self.focus.as_ref().is_none_or(|id| !visited.contains(id)) {
             self.focus.clone_from(&self.focus_order.first().cloned());
@@ -1018,15 +1047,59 @@ impl Panel {
         mounted.event(&id, true, event)
     }
 
+    /// Cycle Tab through the controls of `group` only.
+    ///
+    /// `None` restores the whole panel. A focus outside the group moves to its
+    /// first visible control; a name no control belongs to leaves the focus
+    /// alone and keeps Tab cycling the panel, so a stale name cannot trap the
+    /// keys.
+    pub fn set_focus_group(&mut self, group: Option<&str>) {
+        self.focus_group = group.map(str::to_owned);
+        let member = self
+            .focus_order
+            .iter()
+            .find(|id| self.in_focus_group(id))
+            .cloned();
+        if let Some(member) = member
+            && self
+                .focus
+                .as_ref()
+                .is_none_or(|id| !self.in_focus_group(id))
+        {
+            self.focus = Some(member);
+            self.follow_focus();
+        }
+    }
+
+    fn in_focus_group(&self, id: &str) -> bool {
+        let Some(group) = self.focus_group.as_deref() else {
+            return true;
+        };
+        self.components
+            .get(id)
+            .and_then(|state| state.group.as_deref())
+            == Some(group)
+    }
+
     fn step_focus(&mut self, backward: bool) -> bool {
-        let order = &self.focus_order;
-        let current = order.iter().position(|id| self.focus.as_ref() == Some(id));
-        let mut index = current.unwrap_or(if backward {
-            0
+        let in_group: Vec<String> = self
+            .focus_order
+            .iter()
+            .filter(|id| self.in_focus_group(id))
+            .cloned()
+            .collect();
+        // A group with no visible member keeps the whole panel cycling.
+        let order = if self.focus_group.is_some() && !in_group.is_empty() {
+            in_group
         } else {
-            order.len().saturating_sub(1)
-        });
-        for _ in order {
+            self.focus_order.clone()
+        };
+        if order.is_empty() {
+            return false;
+        }
+        let current = order.iter().position(|id| self.focus.as_ref() == Some(id));
+        let mut index = current.unwrap_or(if backward { 0 } else { order.len() - 1 });
+        for _ in 0..order.len() {
             index = if backward {
                 index.checked_sub(1).unwrap_or(order.len() - 1)
             } else {

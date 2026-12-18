@@ -233,7 +233,9 @@ let status = Widget::reactive(move || {
   gives a child a share of the shortfall and keeps it at its minimum; children
   without a weight are still clipped in order.
 - Route an active panel's terminal events to `Panel::dispatch`. Tab and Shift+Tab
-  cycle through visible controls. The focused control handles editing and
+  cycle through visible controls. Mark a subtree with `Widget::focus_group` and
+  select it with `Panel::set_focus_group` to cycle inside a dialog that stays
+  mounted; the rest is still reachable through `Panel::focus`. The focused control handles editing and
   navigation. The panel emits change, selection, submit, and cancel events.
   `Panel::draw` records the clipped geometry that subsequent mouse events and
   scroll bounds use. Schedule a redraw for terminal events even when there is no
