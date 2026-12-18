@@ -16,7 +16,9 @@ use ratatui::{
 
 use std::ops::Range;
 
-use crate::text::{visible_width, wrap_line};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text::{grapheme_width, visible_width, wrap_line};
 
 /// The styles a rendered document uses. Every field defaults to a modifier, so
 /// a document reads without color on a monochrome terminal.
@@ -204,6 +206,26 @@ pub fn render_with(
             }
             continue;
         }
+        if line.contains('|')
+            && source
+                .get(index)
+                .is_some_and(|(_, next)| is_table_delimiter(next))
+        {
+            let header = table_cells(line);
+            let (delimiter_start, delimiter) = source[index];
+            index += 1;
+            let mut body = Vec::new();
+            while index < source.len() && source[index].1.contains('|') {
+                let (row_start, row) = source[index];
+                body.push((row_start..row_start + row.len(), table_cells(row)));
+                index += 1;
+            }
+            let end = body
+                .last()
+                .map_or(delimiter_start + delimiter.len(), |(range, _)| range.end);
+            rendered.table(header, body, width, style, range.start..end);
+            continue;
+        }
         if let Some(content) = heading(line) {
             rendered.block("", content, width, style.heading, style, range);
             continue;
@@ -288,6 +310,52 @@ fn list_item(line: &str) -> Option<ListItem<'_>> {
     None
 }
 
+/// Whether `line` is a table's `| --- | --- |` delimiter row.
+fn is_table_delimiter(line: &str) -> bool {
+    let cells = table_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let cell = cell.trim_matches(':');
+            cell.len() >= 3 && cell.chars().all(|character| character == '-')
+        })
+}
+
+/// The cells of a table row, without the pipes at its edges.
+fn table_cells(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    line.split('|').map(str::trim).collect()
+}
+
+/// The spans of `spans` that fit `width` columns, and how many they use.
+fn take_width(spans: &[Span<'_>], width: usize) -> (Vec<Span<'static>>, usize) {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let cells = grapheme_width(grapheme);
+            if used + cells > width {
+                break;
+            }
+            text.push_str(grapheme);
+            used += cells;
+        }
+        if !text.is_empty() {
+            kept.push(Span::styled(text, span.style));
+        }
+    }
+    (kept, used)
+}
+
+fn inline_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| visible_width(&span.content)).sum()
+}
+
 /// Render one block under `prefix`, wrapping its text to the columns the
 /// prefix leaves and indenting the rows the item continues on.
 impl Rendered {
@@ -298,6 +366,76 @@ impl Rendered {
             wrapped,
             literal,
         });
+    }
+
+    /// Render a table under `width` columns, narrowing the widest columns
+    /// until every row fits.
+    fn table(
+        &mut self,
+        header: Vec<&str>,
+        body: Vec<(Range<usize>, Vec<&str>)>,
+        width: usize,
+        style: &MarkdownStyle,
+        source: Range<usize>,
+    ) {
+        let columns = header.len();
+        let mut rows = Vec::with_capacity(body.len() + 1);
+        rows.push(
+            header
+                .iter()
+                .map(|cell| inline(cell, style.heading, style))
+                .collect::<Vec<_>>(),
+        );
+        for (_, cells) in &body {
+            rows.push(
+                (0..columns)
+                    .map(|index| inline(cells.get(index).copied().unwrap_or(""), style.text, style))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut widths: Vec<usize> = (0..columns)
+            .map(|column| {
+                rows.iter()
+                    .map(|row| inline_width(&row[column]))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let separators = 3 * columns.saturating_sub(1);
+        let mut total = widths.iter().sum::<usize>() + separators;
+        while total > width {
+            let Some(widest) = widths
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, width)| **width)
+                .map(|(column, _)| column)
+            else {
+                break;
+            };
+            if widths[widest] <= 1 {
+                break;
+            }
+            widths[widest] -= 1;
+            total -= 1;
+        }
+        let mut ranges = Vec::with_capacity(body.len() + 1);
+        ranges.push(source);
+        ranges.extend(body.iter().map(|(range, _)| range.clone()));
+        for (row, range) in rows.iter().zip(ranges) {
+            let mut line = Vec::new();
+            for (column, cells) in row.iter().enumerate() {
+                if column > 0 {
+                    line.push(Span::styled(" │ ".to_owned(), style.marker));
+                }
+                let (mut clipped, used) = take_width(cells, widths[column]);
+                line.append(&mut clipped);
+                // Every column but the last keeps its width, so the rules line up.
+                if column + 1 < columns && used < widths[column] {
+                    line.push(Span::raw(" ".repeat(widths[column] - used)));
+                }
+            }
+            self.push(Line::from(line), range, false, false);
+        }
     }
 
     /// Render one block under `prefix`, wrapping its text to the columns the
@@ -338,6 +476,18 @@ fn inline(text: &str, base: Style, style: &MarkdownStyle) -> Vec<Span<'static>> 
     let mut plain = String::new();
     let mut rest = text;
     while !rest.is_empty() {
+        // A link keeps its label; the destination is the application's to use.
+        if let Some(captured) = rest.strip_prefix('[')
+            && let Some(close) = captured.find("](")
+            && let Some(end) = captured[close + 2..].find(')')
+        {
+            if !plain.is_empty() {
+                rendered.push(Span::styled(std::mem::take(&mut plain), base));
+            }
+            rendered.push(Span::styled(captured[..close].to_owned(), base));
+            rest = &captured[close + 2 + end + 1..];
+            continue;
+        }
         let marker = ["**", "*", "_", "`"]
             .into_iter()
             .find(|marker| rest.starts_with(marker));
@@ -487,5 +637,25 @@ mod tests {
         );
         // A block wrapped into three rows copies once, in its own source bytes.
         assert_eq!(rendered.source_of(2..5, source), "- alpha beta gamma\n");
+    }
+
+    #[test]
+    fn tables_line_up_and_narrow_to_the_width() {
+        let source = "| a | b |\n| --- | --- |\n| 1 | 22 |\n";
+        assert_eq!(rows(source, 40), ["a │ b", "1 │ 22"]);
+        // One column loses a cell so the row fits six columns.
+        assert_eq!(rows(source, 5), ["a │ b", "1 │ 2"]);
+    }
+
+    #[test]
+    fn links_keep_their_label_and_malformed_ones_stay() {
+        assert_eq!(
+            rows("see [docs](https://example.com) now", 80),
+            ["see docs now"]
+        );
+        assert_eq!(
+            rows("[unclosed](https://example.com and more", 80),
+            ["[unclosed](https://example.com and more"]
+        );
     }
 }
