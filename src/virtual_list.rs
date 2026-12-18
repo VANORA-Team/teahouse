@@ -57,6 +57,10 @@ impl Position {
     }
 }
 
+// Resolving an id to its index keeps seeking independent of list size: the
+// list never reads the items in between.
+type IndexResolver = Box<dyn Fn(&str) -> Option<usize> + Send + Sync>;
+
 /// A list backed by an indexed application data source.
 ///
 /// Each text line occupies one row. Empty items occupy one blank row. The
@@ -68,14 +72,21 @@ impl Position {
 /// to either end. Enter submits the selected id. The wheel scrolls independently
 /// of selection. A click on any visible line selects its item.
 ///
-/// Selection and the top line are anchored by index. After changing the source,
-/// use [`Self::set_len`] for tail changes and [`Self::invalidate_item`] or
-/// [`Self::invalidate`] for edited or reordered items. Replacing the component
-/// under the same panel id adopts the new length and source while retaining the
-/// mounted list's selection and scroll anchor.
+/// Selection and the top line are anchored by index. That makes a seek cheap
+/// for any destination, even one whose index is larger than the number of
+/// rows: no prefix is measured to place it. Install [`Self::with_index`] when
+/// the source can map an id back to its index, then [`Self::select_id`] and
+/// [`Self::scroll_to_id`] find an item without reading the items in between.
+///
+/// After changing the source, use [`Self::set_len`] for tail changes and
+/// [`Self::invalidate_item`] or [`Self::invalidate`] for edited or reordered
+/// items. Replacing the component under the same panel id adopts the new
+/// length, source, and id resolver while retaining the mounted list's
+/// selection and scroll anchor.
 pub struct VirtualList {
     len: usize,
     source: Box<dyn FnMut(usize, u16) -> VirtualItem + Send + Sync>,
+    index: Option<IndexResolver>,
     width: u16,
     items: HashMap<usize, VirtualItem>,
     top: Position,
@@ -93,6 +104,7 @@ impl VirtualList {
         Self {
             len,
             source: Box::new(source),
+            index: None,
             width: 0,
             items: HashMap::new(),
             top: Position::default(),
@@ -110,6 +122,18 @@ impl VirtualList {
         Self::new(len, move |index, width| {
             VirtualItem::new(index.to_string(), source(index, width))
         })
+    }
+
+    /// Installs an id resolver so [`Self::select_id`] and [`Self::scroll_to_id`]
+    /// can seek without reading the items in between. The closure receives an
+    /// id and returns the current index of that item, or `None` while the id is
+    /// unknown. An index past the list bounds is treated as unknown.
+    pub fn with_index(
+        mut self,
+        index: impl Fn(&str) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        self.index = Some(Box::new(index));
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -159,6 +183,19 @@ impl VirtualList {
         self.follow_selection = true;
     }
 
+    /// Selects and reveals the item with this id on the next draw.
+    ///
+    /// Returns `false` and leaves the selection and anchor untouched when no
+    /// resolver is installed, the id is unknown, or the resolved index is past
+    /// the current length.
+    pub fn select_id(&mut self, id: &str) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.select(index);
+        true
+    }
+
     /// Places an item and a zero-based line within it at the top on the next
     /// draw. The view shifts back if necessary to fill the last screen.
     pub fn scroll_to(&mut self, index: usize, line: usize) {
@@ -167,6 +204,25 @@ impl VirtualList {
             line,
         };
         self.follow_selection = false;
+    }
+
+    /// Moves the scroll anchor to the first line of the item with this id on
+    /// the next draw, leaving the selection where it is.
+    ///
+    /// Returns `false` and leaves the selection and anchor untouched when no
+    /// resolver is installed, the id is unknown, or the resolved index is past
+    /// the current length.
+    pub fn scroll_to_id(&mut self, id: &str) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.scroll_to(index, 0);
+        true
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        let index = self.index.as_ref().and_then(|resolve| resolve(id))?;
+        (index < self.len).then_some(index)
     }
 
     /// Returns the top item and line. Pending moves are resolved during drawing.
@@ -286,6 +342,7 @@ impl VirtualList {
 impl Component for VirtualList {
     fn update(&mut self, next: Box<dyn Component>) {
         if let Ok(next) = (next as Box<dyn std::any::Any>).downcast::<Self>() {
+            self.index = next.index;
             self.source = next.source;
             self.invalidate();
             self.set_len(next.len);
@@ -385,6 +442,17 @@ mod tests {
         panel.component_mut::<VirtualList>("rows").unwrap()
     }
 
+    // `paint` samples the first cell of each row, so items carry one-letter
+    // labels: index 0 is "a", index 7 is "h".
+    fn row(index: usize, _: u16) -> VirtualItem {
+        let label = char::from(b'a' + (index % 26) as u8);
+        VirtualItem::new(format!("item-{index}"), label.to_string())
+    }
+
+    fn by_id(len: usize) -> VirtualList {
+        VirtualList::new(len, row).with_index(|id| id.strip_prefix("item-")?.parse().ok())
+    }
+
     fn paint(panel: &mut Panel, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width + 2, height + 1)).unwrap();
         terminal
@@ -417,7 +485,8 @@ mod tests {
             i if i == usize::MAX - 2 => Text::from("x\ny"),
             i if i == usize::MAX - 1 => Text::from("z"),
             _ => panic!("unavailable item {index}"),
-        });
+        })
+        .with_index(|id| id.parse().ok());
         let mut panel = Panel::new(Widget::component("rows", rows));
         assert_eq!(paint(&mut panel, 8, 2), "ab");
         assert!(
@@ -426,6 +495,61 @@ mod tests {
         assert_eq!(paint(&mut panel, 8, 2), "yz");
         list(&mut panel).select(0);
         assert_eq!(paint(&mut panel, 8, 2), "ab");
+        assert!(list(&mut panel).select_id(&(usize::MAX - 1).to_string()));
+        assert_eq!(paint(&mut panel, 8, 2), "yz");
+    }
+
+    #[test]
+    fn seeking_by_id_selects_and_reveals() {
+        let mut panel = Panel::new(Widget::component("rows", by_id(100)));
+        assert_eq!(paint(&mut panel, 4, 1), "a");
+        assert!(list(&mut panel).select_id("item-7"));
+        assert_eq!(list(&mut panel).selected(), Some(7));
+        assert_eq!(paint(&mut panel, 4, 1), "h");
+        assert_eq!(list(&mut panel).anchor(), Some((7, 0)));
+    }
+
+    #[test]
+    fn scrolling_by_id_moves_only_the_anchor() {
+        let mut panel = Panel::new(Widget::component("rows", by_id(100)));
+        assert_eq!(paint(&mut panel, 4, 2), "ab");
+        assert!(list(&mut panel).scroll_to_id("item-4"));
+        assert_eq!(list(&mut panel).anchor(), Some((4, 0)));
+        assert_eq!(list(&mut panel).selected(), Some(0));
+        assert_eq!(paint(&mut panel, 4, 2), "ef");
+        assert_eq!(list(&mut panel).selected(), Some(0));
+    }
+
+    #[test]
+    fn unresolvable_ids_leave_the_state_alone() {
+        let mut resolved = Panel::new(Widget::component("rows", by_id(3)));
+        list(&mut resolved).scroll_to(1, 0);
+        for id in ["item-9", "missing"] {
+            assert!(!list(&mut resolved).select_id(id));
+            assert!(!list(&mut resolved).scroll_to_id(id));
+            assert_eq!(list(&mut resolved).selected(), Some(0));
+            assert_eq!(list(&mut resolved).anchor(), Some((1, 0)));
+        }
+        assert_eq!(paint(&mut resolved, 4, 2), "bc");
+
+        let mut plain = Panel::new(Widget::component("rows", VirtualList::new(3, row)));
+        assert!(!list(&mut plain).select_id("item-1"));
+        assert!(!list(&mut plain).scroll_to_id("item-1"));
+        assert_eq!(list(&mut plain).selected(), Some(0));
+        assert_eq!(list(&mut plain).anchor(), Some((0, 0)));
+    }
+
+    #[test]
+    fn seeking_by_id_follows_the_current_length() {
+        let mut panel = Panel::new(Widget::component("rows", by_id(2)));
+        assert!(!list(&mut panel).select_id("item-3"));
+        list(&mut panel).set_len(4);
+        assert!(list(&mut panel).select_id("item-3"));
+        assert_eq!(paint(&mut panel, 4, 2), "cd");
+        list(&mut panel).set_len(2);
+        assert!(!list(&mut panel).select_id("item-3"));
+        assert_eq!(list(&mut panel).selected(), Some(1));
+        assert_eq!(list(&mut panel).anchor(), Some((1, 0)));
     }
 
     // The click lands on the continuation line of the first visible item,
