@@ -73,8 +73,9 @@ editor between two arrangements without losing its draft.
 `teahouse::markdown::render(source, width, &style)` returns the rows, the source
 range behind every row and whether a row is a wrapped continuation or verbatim
 code. `Rendered::source_of` turns a row range back into source, and
-`Rendered::link_at` maps a row and column to the link destination painted there,
-which is what a click needs. `Document::link_at` does the same across blocks.
+`Rendered::link_at` maps a row and display-cell column to the link destination
+painted there, which is what a click needs. `Document::link_at` does the same
+across blocks, including links in table cells.
 
 A host that renders fences itself implements `FenceRenderer` and passes it to
 `render_with`; returning `None` falls back to the default. `MarkdownStyle`
@@ -87,16 +88,19 @@ the rest alone.
 `Document` holds text and Markdown blocks, lays each one out once per width and
 keeps its rows in an `Arc`. Pushing or replacing a block re-renders only that
 block; `rows_from` stops at the end of the window, so a viewport never pays for
-the tail; `with_cache_limit` bounds what stays cached between frames. `row_text`
+the tail; `with_cache_limit` bounds what stays cached between frames, and
+geometry-only prefixes do not pin that budget during deep reads. `row_text`
 reads a painted row back, `find` reports matching rows and `source_of` returns
 the source behind a row range.
 
-`Selection` names two points in those rows. `text` copies between them through
-`row_text`, `source` copies the same rows as Markdown, `spans` reports the
-columns it covers, and `paint` marks them in a buffer for the window and offset
-the viewport already tracks. `link_at_screen` turns a click in that window into
-the destination painted there. A selection names
-rows rather than a window, so scrolling and re-laying out do not move it.
+`Selection` names two points in those rows using character columns. `text`
+copies complete graphemes between them through `row_text`, `source` copies the
+same rows as Markdown, `spans` reports the character columns it covers, and
+`paint` translates them to display cells in a buffer for the window and offset
+the viewport already tracks.
+`link_at_screen` turns a click in that window into the destination painted there.
+A selection names rows rather than a window, so scrolling and re-laying out do
+not move it.
 `examples/document.rs` and `examples/selection.rs` cover the two halves.
 
 ## Run it

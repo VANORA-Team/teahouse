@@ -73,11 +73,11 @@ The subset is headings, paragraphs with inline emphasis, code and links,
 fenced code, bullet and numbered lists, blockquotes and tables; a nested list
 item keeps the depth it was written at, and a construct the renderer does not
 know keeps the text the author wrote. A link keeps its label and reports the
-columns the label was painted at, so `Rendered::link_at` finds its destination
-even after the paragraph wrapped, a reference link resolves against the
-definitions in the same text and those lines take no row, an image shows its alt
-text and fetches nothing, and a table narrows its widest columns until its rows
-fit the width. Code keeps its lines unwrapped, because wrapping source
+display-cell columns the label was painted at, so `Rendered::link_at` finds its
+destination even after the paragraph wrapped, a reference link resolves against
+definitions outside fenced code in the same text and those lines take no row,
+an image shows its alt text and fetches nothing, and a table narrows its widest
+columns until its rows fit the width. Table links retain their hit regions too. Code keeps its lines unwrapped, because wrapping source
 would move what the reader copies.
 
 ```rust
@@ -177,13 +177,16 @@ long document paints without touching the tail; `line_count` and `row_of_block`
 give the geometry a scrollbar or an anchor needs. A width change re-renders
 every block; nothing else does. `with_cache_limit` bounds the rows kept between
 calls: the blocks a call lays out stay, and the least recently used ones go
-first. `row_text` reads one painted row back as plain text, which is what a copy
+first. Viewport and single-row reads do not pin the geometry-only prefix before
+them; full-document operations such as `rows`, `line_count` and `find` may still
+exceed the budget for their call. `row_text` reads one painted row back as plain text, which is what a copy
 or a diagnostic shows, and `find` returns the rows that contain a needle without
 case, paying for the whole document because search reads every row;
 `find_from` and `find_before` step through those matches and wrap at the ends.
 `link_at`
-finds the link destination painted under a row and column, whichever block owns
-that row, and `link_at_screen` does the same for a click in a scrolled window.
+finds the link destination painted under a row and display column, whichever
+block owns that row, and `link_at_screen` does the same for a click in a scrolled
+window.
 `source_of`
 turns a row range back into the source behind it, keeping the Markdown markers a
 selection was written with, so copying a visible range yields text a user can
@@ -191,12 +194,13 @@ paste back.
 
 `Selection::new(row, column)` and `extend` name the two ends of what a reader
 dragged, and `text` copies it through `row_text`: the first row runs from the
-anchor column, the rows between come whole, the last stops at the cursor, a
-column past a short line clamps, and the same range drawn backwards copies the
-same text. `source` copies the same rows as Markdown instead, markers intact.
-Because a selection names rows rather than the window that showed them, it
-survives scrolling and re-layout. `spans` gives the columns it covers
-in each row, in the same character units a copy uses, and `paint` marks those
+anchor character column, the rows between come whole, the last stops at the
+cursor, a column past a short line clamps, and the same range drawn backwards
+copies the same text. Endpoints inside a grapheme expand to its complete
+boundary, so a copy never splits a cluster. `source` copies the same rows as
+Markdown instead, markers intact. Because a selection names rows rather than the
+window that showed them, it survives scrolling and re-layout. `spans` gives the
+character columns it covers in each row, and `paint` translates them to display
 cells in a buffer for the window and offset a scrolled caller already tracks,
 clipping to the window's rectangle.
 
@@ -243,13 +247,13 @@ machine it reported 22000 rows and:
 
 | workload | best |
 | --- | --- |
-| build and lay out 2000 blocks | 49 ms |
-| build a document, paint its first window | 0.55 ms |
-| width change relayout | 46 ms |
+| build and lay out 2000 blocks | 53 ms |
+| build a document, paint its first window | 0.49 ms |
+| width change relayout | 51 ms |
 | append one block, repaint every row | 0.01 ms |
 | replace one block, repaint every row | 0.03 ms |
 | scroll one window down | 0.11 ms |
-| copy a 40-row selection | 0.04 ms |
+| copy a 40-row selection | 0.05 ms |
 
 The first window of a document costs a thousandth of a full layout because
 `rows_from` stops at the window, and a later append or replace costs a thousandth
