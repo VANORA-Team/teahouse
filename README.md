@@ -243,9 +243,9 @@ machine it reported 22000 rows and:
 
 | workload | best |
 | --- | --- |
-| build and lay out 2000 blocks | 46 ms |
-| build a document, paint its first window | 0.44 ms |
-| width change relayout | 45 ms |
+| build and lay out 2000 blocks | 49 ms |
+| build a document, paint its first window | 0.55 ms |
+| width change relayout | 46 ms |
 | append one block, repaint every row | 0.01 ms |
 | replace one block, repaint every row | 0.03 ms |
 | scroll one window down | 0.11 ms |
