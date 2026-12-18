@@ -202,7 +202,9 @@ cargo run --locked --example selection
 `selection` fills a document with lines, moves a caret with the arrows, extends
 a selection with Shift and the arrows, and copies it with `y`. The window shows
 that the highlight and the copy come from the same rows, and quitting prints the
-last copy after the terminal is restored.
+last copy after the terminal is restored. The document also carries a link:
+clicking its label puts the destination in the status row, and a click anywhere
+else says there is none.
 
 ## Extend it
 

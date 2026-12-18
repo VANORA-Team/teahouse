@@ -13,10 +13,12 @@ use teahouse::{
     Document, FrameClock, Panel, Role, ScreenMode, Selection, Signal, TerminalEvents,
     TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal, Widget,
     crossterm::{
-        event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+        event::{
+            Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        },
         terminal,
     },
-    ratatui::{style::Style, widgets::Paragraph},
+    ratatui::{layout::Rect, style::Style, widgets::Paragraph},
 };
 
 #[tokio::main]
@@ -39,6 +41,7 @@ async fn main() -> Result<()> {
 
     let mut document = Document::new();
     document.push_markdown("# Notes worth selecting");
+    document.push_markdown("Open [the notes](https://example.com/notes) for the source.");
     for index in 1..=40 {
         document.push_text(format!(
             "Line {index}: the window lays out only the rows it shows."
@@ -60,6 +63,19 @@ async fn main() -> Result<()> {
             if let Event::Resize(width, height) = event {
                 size = (width, height);
                 dirty = true;
+                continue;
+            }
+            if let Event::Mouse(mouse) = event {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let window = Rect::new(0, 0, size.0, size.1.saturating_sub(1));
+                    let link =
+                        document.link_at_screen(mouse.column, mouse.row, window, offset, size.0);
+                    status.set(match link {
+                        Some(url) => format!("link: {url}"),
+                        None => "no link there".to_owned(),
+                    });
+                    dirty = true;
+                }
                 continue;
             }
             let Event::Key(key) = event else {
