@@ -128,8 +128,9 @@ impl Editor {
     }
 
     // The operations below let a view that paints its own rows keep the buffer,
-    // the selection and the undo history this editor owns. Each returns whether
-    // the text changed, which is when the host reports a change.
+    // the selection and the undo history this editor owns. Moves update the
+    // caret and selection; edits return whether the text changed, which is when
+    // the host reports a change.
 
     /// Move the caret to `position`, clamped to a grapheme boundary. `extend`
     /// keeps the anchor, so the move grows or shrinks the selection.
@@ -147,6 +148,30 @@ impl Editor {
             };
         }
         self.move_to(boundary, extend);
+    }
+
+    /// Move the caret to the start of the previous word. Without `extend` a
+    /// selection collapses to its start instead of moving past it.
+    pub fn move_word_left(&mut self, extend: bool) {
+        let position = if extend {
+            self.word_start()
+        } else {
+            self.selection()
+                .map_or_else(|| self.word_start(), |range| range.start)
+        };
+        self.move_to(position, extend);
+    }
+
+    /// Move the caret to the end of the next word. Without `extend` a selection
+    /// collapses to its end instead of moving past it.
+    pub fn move_word_right(&mut self, extend: bool) {
+        let position = if extend {
+            self.word_end()
+        } else {
+            self.selection()
+                .map_or_else(|| self.word_end(), |range| range.end)
+        };
+        self.move_to(position, extend);
     }
 
     /// Insert `text` at the caret, replacing the selection.
@@ -173,14 +198,18 @@ impl Editor {
 
     // The word deletions take the same replace path as the grapheme deletions,
     // so a selection is replaced and the whole deletion is one undoable edit.
-    fn delete_word_backward(&mut self) -> bool {
+    /// Delete to the start of the previous word, or replace the selection.
+    /// Reports whether the text changed.
+    pub fn delete_word_backward(&mut self) -> bool {
         let range = self
             .selection()
             .unwrap_or_else(|| self.word_start()..self.caret.position);
         self.replace(range, "")
     }
 
-    fn delete_word_forward(&mut self) -> bool {
+    /// Delete to the end of the next word, or replace the selection. Reports
+    /// whether the text changed.
+    pub fn delete_word_forward(&mut self) -> bool {
         let range = self
             .selection()
             .unwrap_or_else(|| self.caret.position..self.word_end());
@@ -387,14 +416,12 @@ impl Editor {
             KeyCode::End if ctrl => self.text.len(),
             // Guarded Ctrl arms must precede the plain Ctrl fallback below.
             KeyCode::Left | KeyCode::Right if ctrl => {
-                let forward = code == KeyCode::Right;
-                if !extend && let Some(range) = self.selection() {
-                    if forward { range.end } else { range.start }
-                } else if forward {
-                    self.word_end()
+                if code == KeyCode::Right {
+                    self.move_word_right(extend);
                 } else {
-                    self.word_start()
+                    self.move_word_left(extend);
                 }
+                return true;
             }
             _ if ctrl => return false,
             KeyCode::Home => self.text[..at].rfind('\n').map_or(0, |i| i + 1),
@@ -727,6 +754,97 @@ mod tests {
         assert!(editor.insert("x"));
         assert_eq!(editor.text(), "x");
         assert_eq!(editor.selection(), None);
+    }
+
+    #[test]
+    fn word_moves_cross_punctuation_and_extend_the_selection() {
+        let mut editor = Editor::new("alpha beta,\ngamma");
+        editor.move_word_left(false);
+        assert_eq!(editor.caret(), 12);
+        editor.move_word_left(false);
+        assert_eq!(editor.caret(), 6);
+
+        editor.move_word_left(true);
+        assert_eq!(editor.selection(), Some(0..6));
+        assert_eq!(&editor.text()[editor.selection().unwrap()], "alpha ");
+
+        // A move without extension collapses to the selection edge first.
+        editor.move_word_right(false);
+        assert_eq!(editor.caret(), 6);
+        assert_eq!(editor.selection(), None);
+        editor.move_word_right(false);
+        assert_eq!(editor.caret(), 10);
+        editor.move_word_right(false);
+        assert_eq!(editor.caret(), 17);
+        editor.move_word_right(false);
+        assert_eq!(editor.caret(), 17);
+    }
+
+    #[test]
+    fn word_deletions_replace_the_selection_and_undo_as_one_edit() {
+        let mut editor = Editor::new("one two, three");
+        assert!(editor.delete_word_backward());
+        assert_eq!(editor.text(), "one two, ");
+        assert_eq!(editor.caret(), 9);
+
+        // The whole deletion is one undo step and restores the caret.
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one two, three");
+        assert_eq!(editor.caret(), 14);
+        assert_eq!(editor.selection(), None);
+
+        editor.set_caret(0, false);
+        assert!(editor.delete_word_forward());
+        assert_eq!(editor.text(), " two, three");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one two, three");
+        assert_eq!(editor.caret(), 0);
+
+        // A selection is replaced, not extended past, and undo restores it.
+        editor.select_all();
+        assert!(editor.delete_word_forward());
+        assert_eq!(editor.text(), "");
+        assert!(!editor.delete_word_forward());
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one two, three");
+        assert_eq!(editor.selection(), Some(0..14));
+
+        // Nothing left in either direction reports no change.
+        editor.set_caret(0, false);
+        assert!(!editor.delete_word_backward());
+        let end = editor.text().len();
+        editor.set_caret(end, false);
+        assert!(!editor.delete_word_forward());
+    }
+
+    #[test]
+    fn word_operations_keep_cjk_and_joined_graphemes_whole() {
+        let mut editor = Editor::new("你好 世界");
+        editor.move_word_left(false);
+        assert_eq!(editor.caret(), 7);
+        assert!(editor.delete_word_backward());
+        assert_eq!(editor.text(), "世界");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "你好 世界");
+        assert_eq!(editor.caret(), 7);
+
+        // An unpunctuated CJK run is one word, so a word move spans all of it.
+        let mut editor = Editor::new("你好世界");
+        editor.set_caret(0, false);
+        editor.move_word_right(true);
+        assert_eq!(editor.selection(), Some(0..12));
+        editor.move_word_left(false);
+        assert_eq!(editor.caret(), 0);
+        assert_eq!(editor.selection(), None);
+
+        // A joined emoji separates words and is never split by word editing.
+        let mut editor = Editor::new("a👩‍💻界");
+        editor.move_word_left(false);
+        assert_eq!(editor.caret(), 12);
+        editor.move_word_right(false);
+        assert_eq!(editor.caret(), 15);
+        assert!(editor.delete_word_backward());
+        assert_eq!(editor.text(), "a👩‍💻");
     }
 
     #[test]
