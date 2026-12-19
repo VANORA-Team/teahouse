@@ -95,11 +95,42 @@ receives the language, the source lines and the width. It returns its own rows
 for a language it handles and `None` to keep the block as written, which is
 where syntax highlighting, diagrams or a copy action belong.
 
+The fence renderer also frames a block a host keeps: `open`, `close` and `code`
+return the rows of a border or a rail, while `None` keeps the plain block. A
+fence that is still streaming gets its opening row and no closing one yet.
+
+`MarkdownOptions` carries the choices a host makes without changing styles: the
+bullet character, OSC 8 hyperlinks for plain http(s) destinations, and a boxed
+table instead of separator rows. `render_with_options` reads them.
+
 `markdown::render` returns the rows together with a `SourceRow` for each: the
 bytes of the source it came from, whether it continues a wrapped block, and
 whether it shows source as written. `Rendered::source_of` turns a range of rows
 back into the Markdown the author wrote, which is what copying a selection as
 source needs.
+
+```rust
+use teahouse::markdown::{MarkdownOptions, MarkdownState, TableStyle, render_stateful};
+
+let mut state = MarkdownState::default();
+let first = render_stateful(
+    "```rust\nlet x = 1;\n",
+    40,
+    &style,
+    &fences,
+    MarkdownOptions { bullet: '-', hyperlinks: true, table: TableStyle::Box },
+    &mut state,
+    true,
+);
+// The rows before the cut do not depend on the text after it: feed the rest
+// with the same state, and re-render from the start when it reports a late
+// reference definition.
+```
+
+`render_stateful` stops at the first cut (the end of a blank line, or a code
+row inside a fence) and reports the lines it used; `MarkdownState` carries the
+open fence and the reference definitions into the next segment, so a stream
+parses once instead of again on every frame.
 
 ```sh
 cargo run --locked --example markdown
