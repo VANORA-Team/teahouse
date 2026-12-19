@@ -77,8 +77,29 @@ code. `Rendered::source_of` turns a row range back into source, and
 painted there, which is what a click needs. `Document::link_at` does the same
 across blocks, including links in table cells.
 
+`MarkdownOptions` carries the choices a host makes without changing styles: a
+`bullet` character, `hyperlinks` wrapping each label in OSC 8 for plain
+`http(s)` destinations only, and `table` choosing `TableStyle::Separators`
+(runs between cells, no outer border, the default) or `TableStyle::Box`
+(edges and rules). `render_with_options` takes them.
+
+`MarkdownState` carries a streamed document between pieces, and
+`render_stateful` stops at the first cut: the end of a blank line outside a
+fence, or the end of a line inside one. The rows before a cut do not depend on
+the text after it. `StatefulRows` reports how many input lines they cover
+(`used_lines`, `None` when it rendered the rest of the input) and whether the
+piece ended with a newline; `definitions_changed` is the late-definition
+signal. When it is set, a caller that already painted earlier rows re-renders
+from the start, because a link before the definition may now resolve.
+`fence_open` says whether the piece leaves a fence open, and
+`close_open_fence` returns the row a complete document would close it with,
+when the renderer draws one.
+
 A host that renders fences itself implements `FenceRenderer` and passes it to
-`render_with`; returning `None` falls back to the default. `MarkdownStyle`
+`render_with`; returning `None` falls back to the default. `render` replaces a
+whole fence's rows; `open` and `close` add rows before and after its code, and
+`code` replaces each code row as it is drawn, where highlighting or a rail
+belongs. A fence still streaming has no closing row yet. `MarkdownStyle`
 carries one `Style` per role, so an application keeps its own palette rather
 than adopting a theme. `examples/markdown.rs` replaces one language and leaves
 the rest alone.
