@@ -479,6 +479,24 @@ pub fn render_stateful(
     }
 }
 
+impl MarkdownState {
+    /// The row that closes the fence a stream still has open.
+    ///
+    /// A viewport paints the bottom of a block while its fence is still
+    /// streaming, so it asks the renderer for the closing row the complete
+    /// document would end with. `None` when no fence is open or the renderer
+    /// draws no frame.
+    pub fn close_open_fence(&self, fences: &dyn FenceRenderer) -> Option<Line<'static>> {
+        self.fence.as_ref()?;
+        fences.close()
+    }
+
+    /// Whether a fence is open at the end of the rendered text.
+    pub fn fence_open(&self) -> bool {
+        self.fence.is_some()
+    }
+}
+
 fn is_stream_closing(line: &str, fence: &StreamFence) -> bool {
     let trimmed = line.trim();
     let length = trimmed
@@ -1500,6 +1518,39 @@ mod tests {
         assert_eq!(
             rows("```\nlet x = 1; let y = 2;\n```", 8),
             ["let x = 1; let y = 2;"]
+        );
+    }
+
+    #[test]
+    fn an_open_fence_reports_the_row_that_would_close_it() {
+        struct Framed;
+
+        impl FenceRenderer for Framed {
+            fn render(&self, _: &str, _: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
+                None
+            }
+
+            fn close(&self) -> Option<Line<'static>> {
+                Some(Line::raw("╰─"))
+            }
+        }
+
+        let style = MarkdownStyle::default();
+        let mut state = MarkdownState::default();
+        assert!(state.close_open_fence(&Framed).is_none());
+        render_stateful(
+            "```rust\nlet x = 1;\n",
+            40,
+            &style,
+            &Framed,
+            MarkdownOptions::default(),
+            &mut state,
+            true,
+        );
+        assert!(state.fence_open());
+        assert_eq!(
+            state.close_open_fence(&Framed).map(|row| row.to_string()),
+            Some("╰─".to_owned())
         );
     }
 
