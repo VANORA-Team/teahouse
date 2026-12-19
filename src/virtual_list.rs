@@ -43,6 +43,17 @@ impl VirtualItem {
     }
 }
 
+/// A row in the viewport returned by [`VirtualList::visible_rows`].
+#[derive(Clone, Copy)]
+pub struct VisibleRow<'a> {
+    /// Zero-based index of the item in the source.
+    pub index: usize,
+    /// Zero-based line within the item. An empty item has one blank row.
+    pub line: usize,
+    pub item: &'a VirtualItem,
+    pub selected: bool,
+}
+
 // An item-relative position lets a seek start at its destination. No prefix of
 // the document has to be measured, even if a single item exceeds u16::MAX rows.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,41 +68,81 @@ impl Position {
     }
 }
 
-// Resolving an id to its index keeps seeking independent of list size: the
-// list never reads the items in between.
 type IndexResolver = Box<dyn Fn(&str) -> Option<usize> + Send + Sync>;
+
+#[derive(Default)]
+struct Location {
+    position: Position,
+    id: Option<String>,
+}
+
+impl Location {
+    // Returns whether a surviving id moved, which can invalidate cached indices.
+    fn rebase(&mut self, len: usize, resolve: Option<&IndexResolver>) -> bool {
+        if len == 0 {
+            *self = Self::default();
+            return false;
+        }
+        if let (Some(resolve), Some(id)) = (resolve, &self.id) {
+            if let Some(index) = resolve(id).filter(|&index| index < len) {
+                let moved = self.position.index != index;
+                self.position.index = index;
+                return moved;
+            }
+            // Use the successor at the old slot, or the new last item. A
+            // line offset into the removed item has no meaning in its replacement.
+            self.position = Position::start(self.position.index.min(len - 1));
+        } else if self.position.index >= len {
+            self.position = Position::start(len - 1);
+        }
+        self.id = None;
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Reveal,
+    Selection,
+    Anchor,
+    Bottom,
+}
 
 /// A list backed by an indexed application data source.
 ///
 /// Each text line occupies one row. Empty items occupy one blank row. The
 /// callback can wrap or abbreviate text for the supplied width. Longer lines
-/// are clipped. Keep ids stable across width changes. The list retains visible
-/// items between frames and can request them again after scrolling or resizing.
+/// are clipped. The list retains visible items between frames and can request
+/// them again after scrolling or resizing.
 ///
-/// Arrows move by item, Page Up/Down by screen rows, and Home/End jump directly
-/// to either end. Enter submits the selected id. The wheel scrolls independently
-/// of selection. A click on any visible line selects its item.
+/// The default component moves by item with the arrows and by screen rows with
+/// Page Up/Down. Home/End jump to either end, Enter submits the selected id,
+/// the wheel scrolls independently of selection, and a click selects the item
+/// on that row. Hosts can use the navigation methods and [`Self::visible_rows`]
+/// to provide their own input handling and drawing.
 ///
-/// Selection and the top line are anchored by index. That makes a seek cheap
-/// for any destination, even one whose index is larger than the number of
-/// rows: no prefix is measured to place it. Install [`Self::with_index`] when
-/// the source can map an id back to its index, then [`Self::select_id`] and
-/// [`Self::scroll_to_id`] find an item without reading the items in between.
+/// Selection and the viewport use item-relative indices and lines, so seeks
+/// never measure a prefix. With [`Self::with_index`], data updates also resolve
+/// the selected and top item by stable id. A surviving anchor keeps its line
+/// offset, clamped to the item's height during layout. The viewport still
+/// backs up to fill the final screen when needed. If an id is gone, the new
+/// item at its previous index takes its place, or the last item if the old
+/// index is out of bounds. A fallback starts at the item's first line. An
+/// empty list has no selection or anchor.
 ///
-/// After changing the source, use [`Self::set_len`] for tail changes and
-/// [`Self::invalidate_item`] or [`Self::invalidate`] for edited or reordered
-/// items. Replacing the component under the same panel id adopts the new
-/// length, source, and id resolver while retaining the mounted list's
-/// selection and scroll anchor.
+/// Use [`Self::set_len`] for tail changes, [`Self::invalidate_item`] after
+/// editing an item, and [`Self::invalidate`] after reordering the source.
+/// [`Self::replace_source`] also adopts a new source and resolver. Replacing
+/// the component under the same panel id uses the same update path.
 pub struct VirtualList {
     len: usize,
     source: Box<dyn FnMut(usize, u16) -> VirtualItem + Send + Sync>,
     index: Option<IndexResolver>,
     width: u16,
     items: HashMap<usize, VirtualItem>,
-    top: Position,
-    selected: Position,
-    follow_selection: bool,
+    top: Location,
+    selected: Location,
+    view: View,
     hits: Vec<Position>,
 }
 
@@ -105,11 +156,11 @@ impl VirtualList {
             len,
             source: Box::new(source),
             index: None,
-            width: 0,
+            width: 1,
             items: HashMap::new(),
-            top: Position::default(),
-            selected: Position::default(),
-            follow_selection: true,
+            top: Location::default(),
+            selected: Location::default(),
+            view: View::Reveal,
             hits: Vec::new(),
         }
     }
@@ -124,15 +175,18 @@ impl VirtualList {
         })
     }
 
-    /// Installs an id resolver so [`Self::select_id`] and [`Self::scroll_to_id`]
-    /// can seek without reading the items in between. The closure receives an
-    /// id and returns the current index of that item, or `None` while the id is
-    /// unknown. An index past the list bounds is treated as unknown.
+    /// Installs an id resolver for seeks and to retain item identity on updates.
+    ///
+    /// The closure receives a unique, width-independent id and returns its
+    /// current index, or `None` if the item is absent. Out-of-bounds indices
+    /// are treated as absent. Installing a resolver captures the ids of the
+    /// current selection and viewport anchor, using width one before layout.
     pub fn with_index(
         mut self,
         index: impl Fn(&str) -> Option<usize> + Send + Sync + 'static,
     ) -> Self {
         self.index = Some(Box::new(index));
+        self.capture_ids();
         self
     }
 
@@ -144,46 +198,103 @@ impl VirtualList {
         self.len == 0
     }
 
-    /// Appends or truncates the tail without invalidating the unchanged prefix.
-    /// Appending keeps the current view. Select the last index to follow new data.
+    /// Updates the length, keeping cached items in the unchanged prefix.
+    /// Use [`Self::invalidate`] as well if retained items changed contents.
     pub fn set_len(&mut self, len: usize) {
-        if len < self.len {
-            self.items.retain(|&index, _| index < len);
-            self.hits.retain(|pos| pos.index < len);
-            if self.selected.index >= len {
-                self.selected = Position::start(len.saturating_sub(1));
-            }
-            if self.top.index >= len {
-                self.top = Position::start(len.saturating_sub(1));
-            }
+        if len == self.len {
+            return;
         }
+        if let Some(resolve) = &self.index {
+            // A filtered source can also change length. Reuse an item only
+            // while its id still maps to the cache slot.
+            self.items
+                .retain(|&index, item| index < len && resolve(&item.id) == Some(index));
+            if self
+                .hits
+                .iter()
+                .any(|pos| pos.index < len && !self.items.contains_key(&pos.index))
+            {
+                self.hits.clear();
+            }
+        } else if len < self.len {
+            self.items.retain(|&index, _| index < len);
+        }
+        self.hits.retain(|pos| pos.index < len);
         self.len = len;
+        self.rebase();
     }
 
-    /// Drops all cached text and heights while retaining the scroll anchor.
+    /// Drops cached text and heights and reconciles positions with the source.
     pub fn invalidate(&mut self) {
-        self.items.clear();
-        self.hits.clear();
+        self.clear_cache();
+        self.rebase();
     }
 
     /// Requests fresh text for this index when it is next needed.
     pub fn invalidate_item(&mut self, index: usize) {
-        if self.items.remove(&index).is_some() {
+        if self.items.remove(&index).is_some() || self.hits.iter().any(|pos| pos.index == index) {
             self.hits.clear();
+        }
+        self.rebase();
+    }
+
+    /// Adopts `next`'s length, source, and resolver, keeping this list's view state.
+    pub fn replace_source(&mut self, next: Self) {
+        self.len = next.len;
+        self.source = next.source;
+        self.index = next.index;
+        self.invalidate();
+    }
+
+    /// Returns the selected index, or `None` if the list is empty.
+    pub fn selected(&self) -> Option<usize> {
+        (!self.is_empty()).then_some(self.selected.position.index)
+    }
+
+    /// Returns the identifier that activating the selected item would submit.
+    pub fn selected_id(&mut self) -> Option<&str> {
+        if self.selected.id.is_some() {
+            return self.selected.id.as_deref();
+        }
+        let index = self.selected()?;
+        Some(&self.item(index).id)
+    }
+
+    /// Selects and reveals an item on the next layout, clamping to the list bounds.
+    pub fn select(&mut self, index: usize) {
+        self.select_position(Position::start(index.min(self.len.saturating_sub(1))));
+    }
+
+    /// Selects and reveals the last line of the last item on the next layout.
+    pub fn select_last(&mut self) {
+        if let Some(index) = self.len.checked_sub(1) {
+            self.select_position(Position {
+                index,
+                line: usize::MAX,
+            });
         }
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        (!self.is_empty()).then_some(self.selected.index)
+    /// Moves selection by items and reveals the destination on the next layout.
+    pub fn move_selection(&mut self, delta: isize) {
+        if let Some(index) = self.selected() {
+            self.select(index.saturating_add_signed(delta));
+        }
     }
 
-    /// Selects and reveals an item on the next draw, clamping to the list bounds.
-    pub fn select(&mut self, index: usize) {
-        self.selected = Position::start(index.min(self.len.saturating_sub(1)));
-        self.follow_selection = true;
+    /// Moves selection by display rows at `width` and reveals the destination.
+    pub fn move_selection_rows(&mut self, delta: isize, width: u16) {
+        if width == 0 || self.is_empty() {
+            return;
+        }
+        self.set_width(width);
+        self.trim_navigation_cache();
+        let position = self.clamp_line(self.selected.position);
+        let position = self.offset(position, delta);
+        self.select_position(position);
     }
 
-    /// Selects and reveals the item with this id on the next draw.
+    /// Selects and reveals the item with this id on the next layout.
     ///
     /// Returns `false` and leaves the selection and anchor untouched when no
     /// resolver is installed, the id is unknown, or the resolved index is past
@@ -192,22 +303,37 @@ impl VirtualList {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        self.select(index);
+        self.selected = Location {
+            position: Position::start(index),
+            id: Some(id.to_owned()),
+        };
+        self.view = View::Reveal;
+        true
+    }
+
+    /// Selects the item at the zero-based row of the last [`Self::visible_rows`]
+    /// layout, preserving the viewport. Returns `false` if the row is unknown.
+    pub fn select_row(&mut self, row: usize) -> bool {
+        let Some(&position) = self.hits.get(row) else {
+            return false;
+        };
+        self.select_position(position);
+        self.view = View::Anchor;
         true
     }
 
     /// Places an item and a zero-based line within it at the top on the next
-    /// draw. The view shifts back if necessary to fill the last screen.
+    /// layout. The view shifts back if necessary to fill the last screen.
     pub fn scroll_to(&mut self, index: usize, line: usize) {
-        self.top = Position {
+        self.set_top(Position {
             index: index.min(self.len.saturating_sub(1)),
             line,
-        };
-        self.follow_selection = false;
+        });
+        self.view = View::Anchor;
     }
 
     /// Moves the scroll anchor to the first line of the item with this id on
-    /// the next draw, leaving the selection where it is.
+    /// the next layout, leaving the selection where it is.
     ///
     /// Returns `false` and leaves the selection and anchor untouched when no
     /// resolver is installed, the id is unknown, or the resolved index is past
@@ -216,8 +342,86 @@ impl VirtualList {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        self.scroll_to(index, 0);
+        self.top = Location {
+            position: Position::start(index),
+            id: Some(id.to_owned()),
+        };
+        self.view = View::Anchor;
         true
+    }
+
+    /// Scrolls independently of selection by display rows. The size is the
+    /// viewport's actual width and height in cells.
+    pub fn scroll_rows(&mut self, delta: isize, width: u16, height: u16) {
+        if delta == 0 || width == 0 || height == 0 || self.is_empty() {
+            return;
+        }
+        self.set_width(width);
+        self.trim_navigation_cache();
+        let position = if self.is_following_bottom() {
+            self.bottom(usize::from(height))
+        } else {
+            self.clamp_line(self.top.position)
+        };
+        let position = self.offset(position, delta);
+        self.set_top(position);
+        self.view = View::Anchor;
+    }
+
+    /// Pins the viewport to the last row, including when data is appended.
+    /// Selection is unchanged. An explicit navigation or scroll unpins it.
+    pub fn follow_bottom(&mut self) {
+        self.view = View::Bottom;
+    }
+
+    /// Whether the viewport is pinned to the last row.
+    pub fn is_following_bottom(&self) -> bool {
+        self.view == View::Bottom
+    }
+
+    /// Returns the top item and line. Pending moves are resolved during layout.
+    pub fn anchor(&self) -> Option<(usize, usize)> {
+        let pos = self.top.position;
+        (!self.is_empty()).then_some((pos.index, pos.line))
+    }
+
+    /// Lays out the viewport and borrows just its rows in screen order. The
+    /// resulting positions are also the hit map for [`Self::select_row`].
+    pub fn visible_rows(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> impl ExactSizeIterator<Item = VisibleRow<'_>> {
+        self.hits.clear();
+        if width != 0 && height != 0 && !self.is_empty() {
+            self.set_width(width);
+            let last = self.layout(usize::from(height));
+            let top = self.top.position;
+            for index in top.index..=last.index {
+                let start = if index == top.index { top.line } else { 0 };
+                let item = self.items.get_mut(&index).expect("measured visible item");
+                let end = if index == last.index {
+                    last.line + 1
+                } else {
+                    item.height()
+                };
+                if let Some(alignment) = item.text.alignment
+                    && let Some(lines) = item.text.lines.get_mut(start..end)
+                {
+                    for line in lines {
+                        line.alignment.get_or_insert(alignment);
+                    }
+                }
+                self.hits
+                    .extend((start..end).map(|line| Position { index, line }));
+            }
+        }
+        self.hits.iter().map(|pos| VisibleRow {
+            index: pos.index,
+            line: pos.line,
+            item: &self.items[&pos.index],
+            selected: pos.index == self.selected.position.index,
+        })
     }
 
     fn index_of(&self, id: &str) -> Option<usize> {
@@ -225,15 +429,77 @@ impl VirtualList {
         (index < self.len).then_some(index)
     }
 
-    /// Returns the top item and line. Pending moves are resolved during drawing.
-    pub fn anchor(&self) -> Option<(usize, usize)> {
-        (!self.is_empty()).then_some((self.top.index, self.top.line))
+    fn rebase(&mut self) {
+        let top_moved = self.top.rebase(self.len, self.index.as_ref());
+        let selection_moved = self.selected.rebase(self.len, self.index.as_ref());
+        if top_moved || selection_moved {
+            self.clear_cache();
+        }
+        self.capture_ids();
+        if self.index.is_some() && self.view == View::Selection {
+            // Once a reveal has been laid out, keep the reading position through
+            // updates even if the selected item has moved offscreen.
+            self.view = View::Anchor;
+        }
+    }
+
+    fn capture_ids(&mut self) {
+        if self.top.id.is_none() {
+            self.top.id = self.id_at(self.top.position.index);
+        }
+        if self.selected.id.is_none() {
+            self.selected.id = if self.selected.position.index == self.top.position.index {
+                self.top.id.clone()
+            } else {
+                self.id_at(self.selected.position.index)
+            };
+        }
+    }
+
+    fn id_at(&mut self, index: usize) -> Option<String> {
+        if self.index.is_none() || index >= self.len {
+            return None;
+        }
+        // An index seek needs the current id before any in-place source edit.
+        // Avoid extending the layout cache when the host only needs the id.
+        Some(match self.items.get(&index) {
+            Some(item) => item.id.clone(),
+            None => (self.source)(index, self.width).id,
+        })
+    }
+
+    fn select_position(&mut self, position: Position) {
+        self.selected = Location {
+            position,
+            id: self.id_at(position.index),
+        };
+        self.view = View::Reveal;
+    }
+
+    fn set_top(&mut self, position: Position) {
+        if self.top.position.index != position.index {
+            self.top.id = self.id_at(position.index);
+        }
+        self.top.position = position;
+    }
+
+    fn clear_cache(&mut self) {
+        self.items.clear();
+        self.hits.clear();
     }
 
     fn set_width(&mut self, width: u16) {
         if self.width != width {
-            self.invalidate();
+            self.clear_cache();
             self.width = width;
+        }
+    }
+
+    fn trim_navigation_cache(&mut self) {
+        // Input can arrive faster than layouts. Limit earlier measurements
+        // that haven't yet been trimmed to the visible window.
+        if self.items.len() > 2 * self.hits.len().max(1) {
+            self.items.clear();
         }
     }
 
@@ -273,65 +539,80 @@ impl VirtualList {
         pos.max(limit)
     }
 
-    fn layout(&mut self, height: usize) {
-        if self.follow_selection {
-            self.selected = self.clamp_line(self.selected);
-            // Reveal the whole selection when it fits. Paging can also place the
-            // cursor partway through an item taller than the available height.
-            let mut bottom = self.selected;
-            bottom.line = bottom.line.saturating_add(height - 1);
-            let bottom = self.clamp_line(bottom);
-            self.top = self.backward(bottom, height - 1, self.top.min(self.selected));
+    fn offset(&mut self, pos: Position, delta: isize) -> Position {
+        if delta < 0 {
+            self.backward(pos, delta.unsigned_abs(), Position::default())
+        } else {
+            self.forward(pos, delta.unsigned_abs())
         }
-        self.top = self.clamp_line(self.top);
-        let last = self.forward(self.top, height - 1);
-        if last.index == self.len - 1 {
-            self.top = self.backward(last, height - 1, Position::default());
-        }
+    }
+
+    fn bottom(&mut self, height: usize) -> Position {
+        let end = self.clamp_line(Position {
+            index: self.len - 1,
+            line: usize::MAX,
+        });
+        self.backward(end, height - 1, Position::default())
+    }
+
+    fn layout(&mut self, height: usize) -> Position {
+        let top = match self.view {
+            View::Selection | View::Reveal => {
+                self.view = View::Selection;
+                let selected = self.clamp_line(self.selected.position);
+                self.selected.position = selected;
+                // Reveal the whole selection when it fits. Paging can also place
+                // the cursor partway through an item taller than the viewport.
+                let bottom = self.clamp_line(Position {
+                    line: selected.line.saturating_add(height - 1),
+                    ..selected
+                });
+                self.backward(bottom, height - 1, self.top.position.min(selected))
+            }
+            View::Anchor => self.top.position,
+            View::Bottom => self.bottom(height),
+        };
+        let top = self.clamp_line(top);
+        let last = self.forward(top, height - 1);
+        let top = if last.index == self.len - 1 {
+            self.backward(last, height - 1, Position::default())
+        } else {
+            top
+        };
+        self.set_top(top);
         self.items
-            .retain(|&index, _| (self.top.index..=last.index).contains(&index));
+            .retain(|&index, _| (top.index..=last.index).contains(&index));
+        last
     }
 
     fn selection_event(&mut self, id: &str) -> Dispatch {
-        let index = self.selected.index;
         Dispatch::Event(PanelEvent::Selected {
             id: id.into(),
-            index,
-            item: self.item(index).id.clone(),
+            index: self.selected.position.index,
+            item: self.selected_id().expect("selection exists").to_owned(),
         })
     }
 
     fn key(&mut self, code: KeyCode, cx: &ComponentContext<'_>) -> Dispatch {
-        let previous = self.selected.index;
-        let page = usize::from(cx.area.height.max(1));
+        let previous = self.selected();
+        let page = cx.area.height.max(1) as isize;
+        let width = cx.area.width.max(1);
         match code {
             KeyCode::Enter => {
                 return Dispatch::Event(PanelEvent::Submitted {
                     id: cx.id.into(),
-                    value: self.item(previous).id.clone(),
+                    value: self.selected_id().expect("selection exists").to_owned(),
                 });
             }
-            KeyCode::Up => self.select(previous.saturating_sub(1)),
-            KeyCode::Down => self.select(previous + 1),
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
             KeyCode::Home => self.select(0),
-            KeyCode::End => {
-                self.selected = Position {
-                    index: self.len - 1,
-                    line: usize::MAX,
-                }
-            }
-            KeyCode::PageUp | KeyCode::PageDown => {
-                let start = self.clamp_line(self.selected);
-                self.selected = if code == KeyCode::PageUp {
-                    self.backward(start, page, Position::default())
-                } else {
-                    self.forward(start, page)
-                };
-            }
+            KeyCode::End => self.select_last(),
+            KeyCode::PageUp => self.move_selection_rows(-page, width),
+            KeyCode::PageDown => self.move_selection_rows(page, width),
             _ => return Dispatch::Ignored,
         }
-        self.follow_selection = true;
-        if self.selected.index == previous {
+        if self.selected() == previous {
             Dispatch::Handled
         } else {
             self.selection_event(cx.id)
@@ -342,45 +623,21 @@ impl VirtualList {
 impl Component for VirtualList {
     fn update(&mut self, next: Box<dyn Component>) {
         if let Ok(next) = (next as Box<dyn std::any::Any>).downcast::<Self>() {
-            self.index = next.index;
-            self.source = next.source;
-            self.invalidate();
-            self.set_len(next.len);
+            self.replace_source(*next);
         }
     }
 
     fn render(&mut self, frame: &mut Frame<'_>, cx: &ComponentContext<'_>) {
         let area = cx.area;
-        self.hits.clear();
-        if area.is_empty() || self.is_empty() {
-            return;
-        }
-        self.set_width(area.width);
-        self.layout(area.height.into());
-        let mut y = area.y;
-        for index in self.top.index..self.len {
-            let item = self.items.get_mut(&index).expect("measured visible item");
-            let start = if index == self.top.index {
-                self.top.line
-            } else {
-                0
-            };
-            let mut style = cx.style.patch(item.text.style);
-            if index == self.selected.index {
+        for (offset, row) in self.visible_rows(area.width, area.height).enumerate() {
+            let area = Rect::new(area.x, area.y + offset as u16, area.width, 1);
+            let mut style = cx.style.patch(row.item.text.style);
+            if row.selected {
                 style = style.patch(cx.highlight);
             }
-            for line in start..item.height() {
-                let row = Rect::new(area.x, y, area.width, 1);
-                frame.buffer_mut().set_style(row, style);
-                if let Some(content) = item.text.lines.get_mut(line) {
-                    content.alignment = content.alignment.or(item.text.alignment);
-                    frame.render_widget(&*content, row);
-                }
-                self.hits.push(Position { index, line });
-                y += 1;
-                if y == area.bottom() {
-                    return;
-                }
+            frame.buffer_mut().set_style(area, style);
+            if let Some(content) = row.item.text.lines.get(row.line) {
+                frame.render_widget(content, area);
             }
         }
     }
@@ -390,11 +647,7 @@ impl Component for VirtualList {
             return Dispatch::Ignored;
         }
         self.set_width(cx.area.width.max(1));
-        // A host can deliver many inputs between draws. Limit the temporary
-        // measurements from paging even when no frame trims the cache.
-        if self.items.len() > 2 * usize::from(cx.area.height.max(1)) {
-            self.items.clear();
-        }
+        self.trim_navigation_cache();
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() => {
                 self.key(key.code, cx)
@@ -402,23 +655,20 @@ impl Component for VirtualList {
             Event::Mouse(mouse) if cx.area.contains((mouse.column, mouse.row).into()) => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let top = self.clamp_line(self.top);
-                        self.top = if mouse.kind == MouseEventKind::ScrollUp {
-                            self.backward(top, 3, Position::default())
+                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
                         } else {
-                            self.forward(top, 3)
+                            3
                         };
-                        self.follow_selection = false;
+                        self.scroll_rows(delta, cx.area.width, cx.area.height);
                         Dispatch::Handled
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        let row = usize::from(mouse.row - cx.area.y);
-                        let Some(&pos) = self.hits.get(row) else {
-                            return Dispatch::Handled;
-                        };
-                        self.selected = pos;
-                        self.follow_selection = false;
-                        self.selection_event(cx.id)
+                        if self.select_row(usize::from(mouse.row - cx.area.y)) {
+                            self.selection_event(cx.id)
+                        } else {
+                            Dispatch::Handled
+                        }
                     }
                     _ => Dispatch::Ignored,
                 }
@@ -495,8 +745,27 @@ mod tests {
         assert_eq!(paint(&mut panel, 8, 2), "yz");
         list(&mut panel).select(0);
         assert_eq!(paint(&mut panel, 8, 2), "ab");
-        assert!(list(&mut panel).select_id(&(usize::MAX - 1).to_string()));
+        let last_id = (usize::MAX - 1).to_string();
+        assert!(list(&mut panel).select_id(&last_id));
         assert_eq!(paint(&mut panel, 8, 2), "yz");
+
+        // The selected item and anchor move from the tail to the middle. Both
+        // sources leave the intervening items unavailable.
+        assert!(list(&mut panel).scroll_to_id(&last_id));
+        let destination = 1_000_000;
+        let replacement = VirtualList::new(usize::MAX, move |index, _| match index {
+            0 => VirtualItem::new("0", "a"),
+            i if i == destination => VirtualItem::new((usize::MAX - 1).to_string(), "z"),
+            _ => panic!("unavailable replacement item {index}"),
+        })
+        .with_index(move |id| match id.parse().ok()? {
+            0 => Some(0),
+            i if i == usize::MAX - 1 => Some(destination),
+            _ => None,
+        });
+        panel.replace(Widget::component("rows", replacement));
+        assert_eq!(list(&mut panel).selected(), Some(destination));
+        assert_eq!(paint(&mut panel, 8, 1), "z");
     }
 
     #[test]
@@ -590,6 +859,113 @@ mod tests {
                 value: "item-2".into()
             })
         );
+    }
+
+    #[test]
+    fn replacing_rows_retains_the_selection_and_the_painted_anchor() {
+        fn rows(data: &'static [(&str, &str)]) -> VirtualList {
+            VirtualList::new(data.len(), move |index, _| {
+                let (id, text) = data[index];
+                VirtualItem::new(id, text)
+            })
+            .with_index(move |id| data.iter().position(|(key, _)| *key == id))
+        }
+
+        let original = rows(&[
+            ("anchor", "a\nb\nc"),
+            ("selection", "s"),
+            ("other", "t"),
+            ("end", "z"),
+        ]);
+        let mut panel = Panel::new(Widget::component("rows", original));
+        list(&mut panel).select(1);
+        assert_eq!(paint(&mut panel, 6, 3), "bcs");
+
+        let replacement = rows(&[
+            ("selection", "s"),
+            ("other", "t"),
+            ("anchor", "a\nb\nc"),
+            ("end", "z"),
+        ]);
+        panel.replace(Widget::component("rows", replacement));
+        assert_eq!(list(&mut panel).selected(), Some(0));
+        assert_eq!(paint(&mut panel, 6, 3), "bcz");
+        assert_eq!(list(&mut panel).anchor(), Some((2, 1)));
+        assert!(matches!(
+            panel.route(&key(KeyCode::Enter)),
+            Dispatch::Event(PanelEvent::Submitted { value, .. }) if value == "selection"
+        ));
+    }
+
+    #[test]
+    fn mutating_rows_retains_pending_ids_and_uses_nearby_items_after_deletion() {
+        let data = Arc::new(RwLock::new(
+            [
+                ("a", "a"),
+                ("b", "b"),
+                ("c", "c"),
+                ("d", "d\ne"),
+                ("f", "f"),
+            ]
+            .to_vec(),
+        ));
+        let source = data.clone();
+        let index = data.clone();
+        let rows = VirtualList::new(5, move |index, _| {
+            let (id, text) = source.read().unwrap()[index];
+            VirtualItem::new(id, text)
+        })
+        .with_index(move |id| index.read().unwrap().iter().position(|(key, _)| *key == id));
+        let mut panel = Panel::new(Widget::component("rows", rows));
+        assert!(list(&mut panel).select_id("b"));
+        list(&mut panel).scroll_to(3, 1);
+
+        // Reorder the mutable source before either position has been drawn.
+        data.write().unwrap().rotate_left(2);
+        list(&mut panel).invalidate();
+        assert_eq!(list(&mut panel).selected(), Some(4));
+        assert_eq!(list(&mut panel).anchor(), Some((1, 1)));
+        assert_eq!(paint(&mut panel, 6, 2), "ef");
+
+        data.write()
+            .unwrap()
+            .retain(|(id, _)| !matches!(*id, "b" | "d"));
+        list(&mut panel).set_len(3);
+        assert_eq!(list(&mut panel).selected(), Some(2));
+        assert_eq!(list(&mut panel).anchor(), Some((1, 0)));
+
+        // The fallback becomes the new identity even before it is drawn.
+        data.write().unwrap().rotate_right(1);
+        list(&mut panel).invalidate();
+        assert_eq!(list(&mut panel).selected(), Some(0));
+        assert_eq!(list(&mut panel).anchor(), Some((2, 0)));
+        assert_eq!(paint(&mut panel, 6, 2), "cf");
+
+        data.write().unwrap().clear();
+        list(&mut panel).set_len(0);
+        assert_eq!(list(&mut panel).selected(), None);
+        assert_eq!(list(&mut panel).anchor(), None);
+    }
+
+    #[test]
+    fn host_viewport_follows_new_rows_until_scrolled_away() {
+        fn visible(list: &mut VirtualList) -> String {
+            list.visible_rows(4, 2)
+                .map(|row| row.item.text.lines[row.line].to_string())
+                .collect()
+        }
+
+        let mut rows =
+            VirtualList::from_text(2, |index, _| Text::from(["a", "b\nc", "d", "e"][index]));
+        rows.follow_bottom();
+        assert_eq!(visible(&mut rows), "bc");
+        rows.set_len(3);
+        assert_eq!(visible(&mut rows), "cd");
+        rows.scroll_rows(-1, 4, 2);
+        rows.set_len(4);
+        assert!(!rows.is_following_bottom());
+        assert_eq!(visible(&mut rows), "bc");
+        assert_eq!(rows.selected(), Some(0));
     }
 
     #[test]
