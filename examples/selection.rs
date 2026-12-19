@@ -1,11 +1,10 @@
-//! A document window with a selection a reader drags and copies.
+//! A document window with a selection that survives resizing and scrolling.
 //!
-//! The arrows move a caret through the laid-out rows, Shift with the arrows
-//! extends a selection from where it started, and `y` copies what the selection
-//! covers. The rows come from `Document::rows_from`, so only the window is laid
-//! out, and the highlight comes from `Selection::paint`, so it names the same
-//! text columns a copy takes, translating them to display cells for painting.
-//! Esc quits and prints the last copy.
+//! The arrows move a caret in display columns, Shift with the arrows extends
+//! the selection, and `y` copies its readable text, including offscreen rows.
+//! `Selection::from_document` and `Selection::extend_in_document` bind the
+//! endpoints to the source. `Selection::paint` highlights that source in the
+//! current window. Esc quits and prints the last copy.
 
 use std::time::Instant;
 
@@ -14,9 +13,7 @@ use teahouse::{
     Document, FrameClock, Panel, Role, ScreenMode, Selection, Signal, TerminalEvents,
     TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal, Widget,
     crossterm::{
-        event::{
-            Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
-        },
+        event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
         terminal,
     },
     ratatui::{layout::Rect, style::Style, widgets::Paragraph},
@@ -45,6 +42,7 @@ async fn main() -> Result<()> {
     let mut document = Document::new();
     document.push_markdown("# Notes worth selecting");
     document.push_markdown("Open [the notes](https://example.com/notes) for the source.");
+    document.push_markdown("- Try selecting the 👩‍💻 and some words, then resize and copy them.");
     for index in 1..=40 {
         document.push_text(format!(
             "Line {index}: the window lays out only the rows it shows."
@@ -55,16 +53,26 @@ async fn main() -> Result<()> {
     let mut panel = Panel::new(view(&status));
     let mut offset = 0usize;
     let mut caret = (0usize, 0usize);
-    let mut selection = Selection::new(0, 0);
-    let mut extending = false;
+    let mut selection = None;
     let mut copied = String::new();
     let mut dirty = true;
-    refresh(&status, &document, caret, &selection);
+    refresh(&status, &document, caret, selection.as_ref());
 
     'ui: loop {
         for event in events.drain()? {
             if let Event::Resize(width, height) = event {
+                let top = document.anchor_at(offset, size.0);
+                let caret_row = document.anchor_at(caret.0, size.0);
                 size = (width, height);
+                offset = top
+                    .and_then(|anchor| document.resolve_anchor(&anchor, width))
+                    .unwrap_or(0);
+                caret.0 = caret_row
+                    .and_then(|anchor| document.resolve_anchor(&anchor, width))
+                    .unwrap_or(0);
+                let line = document.row_text(caret.0, width).unwrap_or_default();
+                caret.1 = move_column(&line, caret.1, KeyCode::Down);
+                refresh(&status, &document, caret, selection.as_ref());
                 dirty = true;
                 continue;
             }
@@ -91,10 +99,11 @@ async fn main() -> Result<()> {
             match key.code {
                 KeyCode::Esc => break 'ui,
                 KeyCode::Char('y') => {
-                    copied = selection.text(&mut document, size.0);
-                    if copied.is_empty() {
-                        copied = document.row_text(caret.0, size.0).unwrap_or_default();
-                    }
+                    copied = if let Some(selected) = active_selection(selection.as_ref()) {
+                        selected.text(&mut document, size.0)
+                    } else {
+                        document.row_text(caret.0, size.0).unwrap_or_default()
+                    };
                     status.set(format!("copied {} chars", copied.chars().count()));
                     continue;
                 }
@@ -110,33 +119,30 @@ async fn main() -> Result<()> {
                 }
             }
             let page = usize::from(size.1.saturating_sub(1).max(1));
-            let lines = document.line_count(size.0);
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-            // A fresh Shift press starts the selection where the caret is;
-            // a plain arrow drops it.
-            if !extending {
-                selection = Selection::new(caret.0, caret.1);
-            }
-            extending = shift;
-            caret = step(&mut document, caret, &key, page, lines, size.0);
             if shift {
-                selection.extend(caret.0, caret.1);
+                if selection.is_none() {
+                    selection = Selection::from_document(&mut document, caret.0, caret.1, size.0);
+                }
+            } else {
+                selection = None;
+            }
+            caret = step(&mut document, caret, key.code, page, size.0);
+            if let Some(selection) = &mut selection {
+                selection.extend_in_document(&mut document, caret.0, caret.1, size.0);
             }
             if caret.0 < offset {
                 offset = caret.0;
             } else if caret.0 >= offset + page {
                 offset = caret.0 + 1 - page;
             }
-            refresh(&status, &document, caret, &selection);
+            refresh(&status, &document, caret, selection.as_ref());
         }
 
         if dirty && clock.is_due(Instant::now()) {
             let page = usize::from(size.1.saturating_sub(1).max(1));
             let rows = document.rows_from(offset, page, size.0);
-            let marked = selection;
-            let caret_row = caret.0;
-            let caret_column = caret.1;
-            let covered = !selection.is_empty();
+            let marked = active_selection(selection.as_ref());
             runtime.draw(
                 &io,
                 size,
@@ -147,7 +153,7 @@ async fn main() -> Result<()> {
                             return;
                         }
                         frame.render_widget(Paragraph::new(rows.clone()), area);
-                        if covered {
+                        if let Some(marked) = marked {
                             marked.paint(
                                 &mut document,
                                 size.0,
@@ -157,15 +163,7 @@ async fn main() -> Result<()> {
                                 Style::new().reversed(),
                             );
                         } else {
-                            mark_caret(
-                                &mut document,
-                                size.0,
-                                frame.buffer_mut(),
-                                area,
-                                offset,
-                                caret_row,
-                                caret_column,
-                            );
+                            mark_caret(frame.buffer_mut(), area, offset, caret);
                         }
                     });
                 },
@@ -194,109 +192,73 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Where the caret lands after `key`, clamped to the document.
+/// Where the caret lands after the key, clamped to the document.
 fn step(
     document: &mut Document,
     caret: (usize, usize),
-    key: &KeyEvent,
+    key: KeyCode,
     page: usize,
-    lines: usize,
     width: u16,
 ) -> (usize, usize) {
     let (row, column) = caret;
-    let row = match key.code {
+    let target = match key {
         KeyCode::Up => row.saturating_sub(1),
-        KeyCode::Down => (row + 1).min(lines.saturating_sub(1)),
+        KeyCode::Down => row + 1,
         KeyCode::PageUp => row.saturating_sub(page),
-        KeyCode::PageDown => (row + page).min(lines.saturating_sub(1)),
+        KeyCode::PageDown => row + page,
         _ => row,
     };
-    let line = document.row_text(row, width).unwrap_or_default();
-    let column = match key.code {
-        KeyCode::Left => move_column(&line, column, false),
-        KeyCode::Right => move_column(&line, column, true),
-        _ => column.min(last_caret_column(&line)),
+    let (row, line) = if let Some(line) = document.row_text(target, width) {
+        (target, line)
+    } else {
+        let last = document.line_count(width).saturating_sub(1);
+        (last, document.row_text(last, width).unwrap_or_default())
     };
-    (row, column)
+    (row, move_column(&line, column, key))
 }
 
-/// Move by one whole grapheme, expressed in character columns.
-fn move_column(line: &str, column: usize, forward: bool) -> usize {
-    let mut boundaries: Vec<usize> = vec![0];
-    let mut current: usize = 0;
-    for grapheme in line.graphemes(true) {
-        current = current.saturating_add(grapheme.chars().count());
-        boundaries.push(current);
-    }
-    let column = column.min(current);
-    let last = boundaries
-        .get(boundaries.len().saturating_sub(2))
-        .copied()
-        .unwrap_or(0);
-    if forward {
-        boundaries
-            .into_iter()
-            .find(|boundary| *boundary > column)
-            .unwrap_or(current)
-            .min(last)
+/// Move by complete graphemes, counting terminal display columns.
+fn move_column(line: &str, column: usize, key: KeyCode) -> usize {
+    let boundaries = line.graphemes(true).scan(0, |column, grapheme| {
+        *column += grapheme_width(grapheme);
+        Some(*column)
+    });
+    if key == KeyCode::Right {
+        let mut last = 0;
+        for boundary in boundaries {
+            last = boundary;
+            if boundary > column {
+                break;
+            }
+        }
+        last
     } else {
         boundaries
-            .into_iter()
-            .rev()
-            .find(|boundary| *boundary < column)
+            .take_while(|&boundary| {
+                boundary < column || (key != KeyCode::Left && boundary == column)
+            })
+            .last()
             .unwrap_or(0)
     }
 }
 
-/// The last addressable caret column, without splitting the final grapheme.
-fn last_caret_column(line: &str) -> usize {
-    let mut boundaries: Vec<usize> = vec![0];
-    let mut current: usize = 0;
-    for grapheme in line.graphemes(true) {
-        current = current.saturating_add(grapheme.chars().count());
-        boundaries.push(current);
-    }
-    boundaries
-        .get(boundaries.len().saturating_sub(2))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// Convert a character-column caret to the terminal cell it occupies.
-fn display_column(line: &str, column: usize) -> usize {
-    let mut characters: usize = 0;
-    let mut display: usize = 0;
-    for grapheme in line.graphemes(true) {
-        if characters >= column {
-            break;
-        }
-        display = display.saturating_add(grapheme_width(grapheme));
-        characters = characters.saturating_add(grapheme.chars().count());
-    }
-    display
-}
-
 fn mark_caret(
-    document: &mut Document,
-    width: u16,
     buffer: &mut teahouse::ratatui::buffer::Buffer,
-    area: teahouse::ratatui::layout::Rect,
+    area: Rect,
     offset: usize,
-    row: usize,
-    column: usize,
+    (row, column): (usize, usize),
 ) {
-    if row < offset || row >= offset + usize::from(area.height) {
+    if row < offset || row - offset >= usize::from(area.height) || column >= usize::from(area.width)
+    {
         return;
     }
-    let line = document.row_text(row, width).unwrap_or_default();
-    let column = display_column(&line, column);
-    let y = area.y + u16::try_from(row - offset).unwrap_or_default();
-    let x = area
-        .x
-        .saturating_add(u16::try_from(column).unwrap_or(u16::MAX));
-    if x < area.right() {
-        buffer[(x, y)].set_style(Style::new().reversed());
-    }
+    let x = area.x + u16::try_from(column).expect("column is in the viewport");
+    let y = area.y + u16::try_from(row - offset).expect("row is in the viewport");
+    buffer[(x, y)].set_style(Style::new().reversed());
+}
+
+fn active_selection(selection: Option<&Selection>) -> Option<&Selection> {
+    selection.filter(|selection| !selection.is_empty())
 }
 
 fn view(status: &Signal<String>) -> Widget {
@@ -313,12 +275,15 @@ fn refresh(
     status: &Signal<String>,
     document: &Document,
     caret: (usize, usize),
-    selection: &Selection,
+    selection: Option<&Selection>,
 ) {
-    let rows = selection.rows();
-    let selected = rows.end.saturating_sub(rows.start);
+    let selected = if active_selection(selection).is_some() {
+        " · selection active"
+    } else {
+        ""
+    };
     status.set(format!(
-        "{} blocks · row {} · {selected} rows selected · Shift+arrows select · y copies · Esc quits",
+        "{} blocks · row {}{selected} · Shift+arrows select · y copies · Esc quits",
         document.len(),
         caret.0 + 1,
     ));

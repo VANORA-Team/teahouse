@@ -1,207 +1,505 @@
-//! A range of laid-out rows a reader selected.
+//! Grapheme-safe visual and source-bound document selection.
 
 use std::ops::Range;
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{document::Document, text::grapheme_width};
+use crate::{
+    document::{BlockKey, Document},
+    markdown::{RowMapping, SourceSpan},
+};
 
-/// The text a reader selected between two points of a laid-out document.
+/// The text a reader selected between two points in a document.
 ///
-/// A point is a row and a zero-based character column in that row's plain text.
-/// Endpoints inside a grapheme expand to its complete boundary, so copying never
-/// splits a cluster. A selection survives scrolling because it names rows, not
-/// the window that showed them. [`Selection::text`] reads the rows back through
-/// [`Document::row_text`], and a selection drawn backwards copies the same text
-/// as the same range drawn forwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`Selection::from_document`] binds display columns to the document's
+/// source. The selection follows that source across wrapping, scrolling and
+/// append. Incompatible replacements of selected blocks invalidate the range.
+/// [`Selection::new`] is for callers that want to keep visual row and
+/// character coordinates across operations on the layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     anchor: (usize, usize),
     cursor: (usize, usize),
+    source: Option<SourceSelection>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Boundary {
-    byte: usize,
-    character: usize,
-    column: usize,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourcePoint {
+    block: BlockKey,
+    revision: u64,
+    // A caret inside a wide grapheme expands outwards when it becomes an
+    // endpoint. A caret between graphemes is a single byte boundary.
+    boundary: Range<usize>,
+}
+
+impl SourcePoint {
+    fn at(document: &mut Document, row: usize, column: usize, width: u16) -> Option<(usize, Self)> {
+        let anchor = document.anchor_at(row, width)?;
+        let index = document.index_of_block(anchor.block())?;
+        let mapping = document.row_mapping(row, width)?;
+        let mut spans = mapping
+            .columns
+            .iter()
+            .filter(|span| span.copy && !span.source.is_empty());
+        let mut byte = anchor.source().source.start;
+        let boundary = loop {
+            let Some(span) = spans.next() else {
+                break byte..byte;
+            };
+            if column <= span.columns.start {
+                break span.source.start..span.source.start;
+            }
+            if column < span.columns.end {
+                break span.source.clone();
+            }
+            byte = span.source.end;
+        };
+        Some((
+            index,
+            Self {
+                block: anchor.block().clone(),
+                revision: anchor.source_revision(),
+                boundary,
+            },
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceSlice {
+    revision: u64,
+    bytes: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceSelection {
+    anchor: SourcePoint,
+    first: usize,
+    // Save the revisions and selected extents of the intervening blocks as
+    // well. Replacing an offscreen block cannot silently change what is copied.
+    slices: Vec<SourceSlice>,
+}
+
+impl SourceSelection {
+    fn is_valid(&self, document: &Document) -> bool {
+        document
+            .index_of_block(&self.anchor.block)
+            .is_some_and(|index| {
+                document.block_source_revision(index) == Some(self.anchor.revision)
+            })
+            && self.slices.iter().enumerate().all(|(offset, slice)| {
+                document.block_source_revision(self.first + offset) == Some(slice.revision)
+            })
+    }
+
+    fn slice(&self, index: usize) -> Option<&Range<usize>> {
+        self.slices
+            .get(index.checked_sub(self.first)?)
+            .map(|slice| &slice.bytes)
+    }
+
+    // With a viewport, only the blocks that intersect that window need row
+    // mappings. In particular, do not resolve a distant selection endpoint.
+    fn visit_rows(
+        &self,
+        document: &mut Document,
+        width: u16,
+        window: Option<Range<usize>>,
+        mut visit: impl FnMut(&mut Document, usize, usize, &Range<usize>, RowMapping),
+    ) {
+        if self.slices.is_empty() || !self.is_valid(document) {
+            return;
+        }
+        let (mut index, mut row, limit) = if let Some(window) = window {
+            if window.is_empty() {
+                return;
+            }
+            let Some(anchor) = document.anchor_at(window.start, width) else {
+                return;
+            };
+            let Some(index) = document.index_of_block(anchor.block()) else {
+                return;
+            };
+            (index, window.start, window.end)
+        } else {
+            let Some(row) = document.row_of_block(self.first, width) else {
+                return;
+            };
+            (self.first, row, usize::MAX)
+        };
+        while row < limit && index < self.first + self.slices.len() {
+            let end = limit.min(
+                document
+                    .row_of_block(index + 1, width)
+                    .unwrap_or_else(|| document.line_count(width)),
+            );
+            if let Some(bytes) = self.slice(index) {
+                for row in row..end {
+                    if let Some(mapping) = document.row_mapping(row, width) {
+                        visit(document, index, row, bytes, mapping);
+                    }
+                }
+            }
+            row = end;
+            index += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum Bias {
-    Start,
-    End,
+struct Boundary {
+    byte: usize,
+    character: usize,
 }
 
-/// Resolve a character column to a complete grapheme boundary.
-///
-/// Start endpoints round down and end endpoints round up when they fall inside
-/// a grapheme. The display column is carried alongside the text position so
-/// painting can use the same selection without slicing a cluster.
-fn boundary(text: &str, column: usize, bias: Bias) -> Boundary {
-    let mut character: usize = 0;
-    let mut display: usize = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        if column == character {
-            return Boundary {
-                byte: index,
-                character,
-                column: display,
+/// Resolve a character column to a complete grapheme boundary. Start points
+/// round down and end points round up inside a grapheme.
+fn boundary(text: &str, column: usize, end: bool) -> Boundary {
+    let mut character = 0;
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        let next = character + grapheme.chars().count();
+        if column < next {
+            return if end && column > character {
+                Boundary {
+                    byte: byte + grapheme.len(),
+                    character: next,
+                }
+            } else {
+                Boundary { byte, character }
             };
         }
-        let next_character = character.saturating_add(grapheme.chars().count());
-        let next_display = display.saturating_add(grapheme_width(grapheme));
-        if column < next_character {
-            return match bias {
-                Bias::Start => Boundary {
-                    byte: index,
-                    character,
-                    column: display,
-                },
-                Bias::End => Boundary {
-                    byte: index + grapheme.len(),
-                    character: next_character,
-                    column: next_display,
-                },
-            };
-        }
-        character = next_character;
-        display = next_display;
-        if column == character {
-            return Boundary {
-                byte: index + grapheme.len(),
-                character,
-                column: display,
-            };
-        }
+        character = next;
     }
     Boundary {
         byte: text.len(),
         character,
-        column: display,
     }
 }
 
-struct RowSelection {
+fn overlap(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
+    a.start.max(b.start)..a.end.min(b.end)
+}
+
+fn selected_spans<'a>(
+    mapping: &'a RowMapping,
+    range: &'a Range<usize>,
+    position: impl Fn(&SourceSpan) -> &Range<usize> + 'a,
+) -> impl Iterator<Item = &'a SourceSpan> {
+    mapping
+        .columns
+        .iter()
+        .filter(move |span| span.copy && !overlap(position(span), range).is_empty())
+}
+
+fn character_spans<'a>(
+    result: &mut Vec<(usize, Range<usize>)>,
     row: usize,
-    text: String,
-    bytes: Range<usize>,
-    characters: Range<usize>,
-    cells: Range<usize>,
+    text: &str,
+    spans: impl Iterator<Item = &'a SourceSpan>,
+) {
+    let mut byte = 0;
+    let mut character = 0;
+    for span in spans {
+        let start = character + text[byte..span.bytes.start].chars().count();
+        character = start + text[span.bytes.clone()].chars().count();
+        byte = span.bytes.end;
+        if let Some((_, previous)) = result
+            .last_mut()
+            .filter(|(r, range)| *r == row && range.end == start)
+        {
+            previous.end = character;
+        } else {
+            result.push((row, start..character));
+        }
+    }
+}
+
+fn row_source_bounds(mapping: &RowMapping) -> Option<Range<usize>> {
+    let mut copyable = mapping.columns.iter().filter(|span| span.copy);
+    if let Some(first) = copyable.next() {
+        Some(first.source.start..copyable.next_back().unwrap_or(first).source.end)
+    } else {
+        Some(mapping.columns.first()?.source.start..mapping.columns.last()?.source.end)
+    }
+}
+
+fn push_selected_join(
+    out: &mut String,
+    join: Option<&str>,
+    source: &str,
+    gap: Range<usize>,
+    bytes: &Range<usize>,
+    both_rows_selected: bool,
+) {
+    let separator = join.unwrap_or("\n");
+    if separator.is_empty() {
+        return;
+    }
+    // A display boundary may have moved into a soft wrap since selection.
+    // Copy only the selected part of the whitespace dropped at that wrap.
+    if let Some(offset) = source.get(gap.clone()).and_then(|gap| gap.find(separator)) {
+        let start = gap.start + offset;
+        let selected = overlap(&(start..start + separator.len()), bytes);
+        if !selected.is_empty() {
+            out.push_str(&source[selected]);
+        }
+    } else if both_rows_selected {
+        // Transformed content can map several display rows to one source
+        // construct. Use the renderer's separator for those rows.
+        out.push_str(separator);
+    }
 }
 
 impl Selection {
-    /// A selection starting at `row`, `column`.
+    /// A visual selection starting at `row` and zero-based character `column`.
+    /// Visual endpoints are interpreted at the width given to each operation.
     pub fn new(row: usize, column: usize) -> Self {
         Self {
             anchor: (row, column),
             cursor: (row, column),
+            source: None,
         }
     }
 
-    /// Move the far end of the selection, keeping the anchor where it started.
-    pub fn extend(&mut self, row: usize, column: usize) {
-        self.cursor = (row, column);
+    /// Start a source-bound selection at a zero-based document row and display
+    /// column. Endpoints inside a wide grapheme include the whole grapheme.
+    /// Returns `None` when the row is absent. Use the same document when
+    /// extending, copying or painting the selection.
+    pub fn from_document(
+        document: &mut Document,
+        row: usize,
+        column: usize,
+        width: u16,
+    ) -> Option<Self> {
+        let (first, anchor) = SourcePoint::at(document, row, column, width)?;
+        Some(Self {
+            source: Some(SourceSelection {
+                anchor,
+                first,
+                slices: Vec::new(),
+            }),
+            ..Self::new(row, column)
+        })
     }
 
-    /// The anchor, where the selection started.
+    /// Move the far end of a source-bound selection to a document row and
+    /// display column in the current layout. Returns `false` for an absent
+    /// row, an invalidated selection or a selection created with [`Self::new`].
+    pub fn extend_in_document(
+        &mut self,
+        document: &mut Document,
+        row: usize,
+        column: usize,
+        width: u16,
+    ) -> bool {
+        let Some(source) = self
+            .source
+            .as_mut()
+            .filter(|source| source.is_valid(document))
+        else {
+            return false;
+        };
+        let Some((cursor_index, cursor)) = SourcePoint::at(document, row, column, width) else {
+            return false;
+        };
+        let anchor_index = document
+            .index_of_block(&source.anchor.block)
+            .expect("validated anchor");
+        let point = |index, bytes: &Range<usize>| (index, bytes.start, bytes.end);
+        let anchor = point(anchor_index, &source.anchor.boundary);
+        let cursor = point(cursor_index, &cursor.boundary);
+        let (start, end) = if anchor <= cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        let mut slices = Vec::new();
+        if start != end {
+            for index in start.0..=end.0 {
+                let from = if index == start.0 { start.1 } else { 0 };
+                let len = document
+                    .block_source(index)
+                    .expect("selected block exists")
+                    .len();
+                let to = if index == end.0 { end.2 } else { len };
+                let revision = document
+                    .block_source_revision(index)
+                    .expect("selected block exists");
+                slices.push(SourceSlice {
+                    revision,
+                    bytes: from..to,
+                });
+            }
+        }
+        source.first = start.0;
+        source.slices = slices;
+        self.cursor = (row, column);
+        true
+    }
+
+    /// Move the far end of a visual selection. For a source-bound selection,
+    /// use [`Self::extend_in_document`].
+    pub fn extend(&mut self, row: usize, column: usize) {
+        if self.source.is_none() {
+            self.cursor = (row, column);
+        }
+    }
+
+    /// The coordinates where the selection started, in the capturing layout.
     pub fn anchor(&self) -> (usize, usize) {
         self.anchor
     }
 
-    /// The moving end of the selection.
+    /// The last coordinates passed when moving the end of the selection.
     pub fn cursor(&self) -> (usize, usize) {
         self.cursor
     }
 
-    /// Whether both ends sit on the same point, which selects nothing.
+    /// Whether both ends selected the same point when captured. For a
+    /// source-bound selection, copying and painting also check its revisions.
     pub fn is_empty(&self) -> bool {
-        self.anchor == self.cursor
+        self.source
+            .as_ref()
+            .map_or(self.anchor == self.cursor, |source| {
+                source.slices.is_empty()
+            })
     }
 
-    /// Every row the selection touches, from the first to the last. The range
-    /// is empty when the selection is.
+    /// The rows spanned by the captured coordinates. Use [`Self::spans`] to
+    /// query where a source-bound selection highlights in the current layout.
     pub fn rows(&self) -> Range<usize> {
         if self.is_empty() {
             let row = self.anchor.0;
             return row..row;
         }
-        let (start, end) = self.ordered();
-        start.0..end.0 + 1
+        self.anchor.0.min(self.cursor.0)..self.anchor.0.max(self.cursor.0).saturating_add(1)
     }
 
-    /// The selected text laid out at `width`.
-    ///
-    /// The first row contributes from the anchor character column on, the rows
-    /// between contribute whole, and the last row stops at the cursor character
-    /// column. Endpoints inside a grapheme expand to its complete boundary, and
-    /// a column past the end of its row clamps to the row's end.
+    /// Copy the selected readable text. This omits decoration, restores
+    /// whitespace omitted by wrapping, and keeps hard line breaks. An
+    /// invalidated source-bound selection copies an empty string.
     pub fn text(&self, document: &mut Document, width: u16) -> String {
-        self.selected_rows(document, width)
-            .into_iter()
-            .map(|row| row.text[row.bytes].to_owned())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Map the selection to text, character and display-cell ranges for each
-    /// row. All three views come from one pair of grapheme-safe endpoints.
-    fn selected_rows(&self, document: &mut Document, width: u16) -> Vec<RowSelection> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let (start, end) = self.ordered();
-        let mut selected = Vec::new();
-        for row in start.0..=end.0 {
-            let Some(text) = document.row_text(row, width) else {
-                break;
-            };
-            let from = boundary(&text, if row == start.0 { start.1 } else { 0 }, Bias::Start);
-            let to = boundary(
-                &text,
-                if row == end.0 { end.1 } else { usize::MAX },
-                Bias::End,
+        let mut out = String::new();
+        if let Some(source) = &self.source {
+            let mut previous: Option<(usize, usize, bool)> = None;
+            source.visit_rows(
+                document,
+                width,
+                None,
+                |document, index, row, bytes, mapping| {
+                    let mut spans = selected_spans(&mapping, bytes, |span| &span.source).peekable();
+                    let has_text = spans.peek().is_some();
+                    let bounds = row_source_bounds(&mapping).or_else(|| {
+                        document
+                            .anchor_at(row, width)
+                            .map(|anchor| anchor.source().source.clone())
+                    });
+                    let Some(bounds) = bounds else { return };
+                    if let Some((previous_index, previous_end, previous_has_text)) = previous {
+                        if previous_index == index {
+                            let source =
+                                document.block_source(index).expect("selected block exists");
+                            push_selected_join(
+                                &mut out,
+                                mapping.join.as_deref(),
+                                source,
+                                previous_end..bounds.start,
+                                bytes,
+                                previous_has_text && has_text,
+                            );
+                        } else {
+                            out.push('\n');
+                        }
+                    }
+                    if has_text && let Some(text) = document.row_text(row, width) {
+                        out.extend(spans.map(|span| &text[span.bytes.clone()]));
+                    }
+                    previous = Some((index, bounds.end, has_text));
+                },
             );
-            selected.push(RowSelection {
-                row,
-                bytes: from.byte.min(to.byte)..to.byte,
-                characters: from.character.min(to.character)..to.character,
-                cells: from.column.min(to.column)..to.column,
-                text,
-            });
+        } else {
+            let mut first = true;
+            self.visit_visual_rows(
+                document,
+                width,
+                self.rows(),
+                |_, text, mapping, bytes, _| {
+                    if !first {
+                        out.push_str(mapping.join.as_deref().unwrap_or("\n"));
+                    }
+                    first = false;
+                    out.extend(
+                        selected_spans(&mapping, &bytes, |span| &span.bytes)
+                            .map(|span| &text[span.bytes.clone()]),
+                    );
+                },
+            );
         }
-        selected
+        out
     }
 
-    /// The source behind the rows the selection touches.
-    ///
-    /// This is the "copy as Markdown" counterpart to [`Selection::text`]: the
-    /// rows are handed to [`Document::source_of`], so a Markdown row answers
-    /// with the source it was rendered from, markers and all, and a text row
-    /// with the line it wraps. The rows are named whole by the range, which
-    /// means a selection over part of a wrapped paragraph copies that
-    /// paragraph once.
+    /// Copy the original UTF-8 source. A source-bound selection copies its
+    /// saved byte ranges. For a visual selection the complete source lines of
+    /// the touched display rows are returned, as in [`Document::source_of`].
     pub fn source(&self, document: &mut Document, width: u16) -> String {
-        document.source_of(self.rows(), width)
+        let Some(source) = &self.source else {
+            return document.source_of(self.rows(), width);
+        };
+        if !source.is_valid(document) {
+            return String::new();
+        }
+        let mut out = String::new();
+        for (offset, slice) in source.slices.iter().enumerate() {
+            let Some(text) = document
+                .block_source(source.first + offset)
+                .and_then(|block| block.get(slice.bytes.clone()))
+            else {
+                return String::new();
+            };
+            if offset != 0 {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+        out
     }
 
-    /// The character columns the selection highlights, one entry per row it
-    /// touches. These are the same text units used by [`Selection::text`];
-    /// [`Selection::paint`] translates them to display cells.
+    /// The character ranges highlighted in the current layout. A row can
+    /// contribute multiple ranges when decorations separate selected text.
     pub fn spans(&self, document: &mut Document, width: u16) -> Vec<(usize, Range<usize>)> {
-        self.selected_rows(document, width)
-            .into_iter()
-            .map(|row| (row.row, row.characters))
-            .collect()
+        let mut result = Vec::new();
+        if let Some(source) = &self.source {
+            source.visit_rows(document, width, None, |document, _, row, bytes, mapping| {
+                let spans = selected_spans(&mapping, bytes, |span| &span.source);
+                if let Some(text) = document.row_text(row, width) {
+                    character_spans(&mut result, row, &text, spans);
+                }
+            });
+        } else {
+            self.visit_visual_rows(
+                document,
+                width,
+                self.rows(),
+                |row, text, mapping, bytes, column| {
+                    if bytes.is_empty() {
+                        result.push((row, column..column));
+                    } else {
+                        character_spans(
+                            &mut result,
+                            row,
+                            &text,
+                            selected_spans(&mapping, &bytes, |span| &span.bytes),
+                        );
+                    }
+                },
+            );
+        }
+        result
     }
 
-    /// Paint the selection over the rows a window shows.
-    ///
-    /// `window` is where the viewport sits and `offset` is the document row it
-    /// starts at, which is what a scrolled caller already tracks; rows outside
-    /// the window are left alone. Character ranges are translated to display
-    /// cells using each grapheme's width, then clipped to the window.
+    /// Paint only the selected display cells inside `window`. The document
+    /// row at the top of the window is `offset`.
     pub fn paint(
         &self,
         document: &mut Document,
@@ -211,30 +509,59 @@ impl Selection {
         buffer: &mut Buffer,
         style: Style,
     ) {
-        for selected in self.selected_rows(document, width) {
-            if selected.row < offset || selected.row >= offset + usize::from(window.height) {
-                continue;
+        let clip = window.intersection(buffer.area);
+        if self.is_empty() || clip.is_empty() {
+            return;
+        }
+        let rows = offset.saturating_add(usize::from(clip.y - window.y))
+            ..offset.saturating_add(usize::from(clip.bottom() - window.y));
+        let columns = usize::from(clip.x - window.x)..usize::from(clip.right() - window.x);
+        let mut paint = |row: usize, span: &SourceSpan| {
+            let y = window.y + u16::try_from(row - offset).expect("row is clipped to the window");
+            for column in overlap(&columns, &span.columns) {
+                let x = window.x + u16::try_from(column).expect("column is clipped to the window");
+                buffer[(x, y)].set_style(style);
             }
-            let y = window
-                .y
-                .saturating_add(u16::try_from(selected.row - offset).unwrap_or_default());
-            for column in selected.cells {
-                let x = window
-                    .x
-                    .saturating_add(u16::try_from(column).unwrap_or(u16::MAX));
-                if x < window.right() {
-                    buffer[(x, y)].set_style(style);
+        };
+        if let Some(source) = &self.source {
+            source.visit_rows(document, width, Some(rows), |_, _, row, bytes, mapping| {
+                for span in selected_spans(&mapping, bytes, |span| &span.source) {
+                    paint(row, span);
                 }
-            }
+            });
+        } else {
+            self.visit_visual_rows(
+                document,
+                width,
+                overlap(&self.rows(), &rows),
+                |row, _, mapping, bytes, _| {
+                    for span in selected_spans(&mapping, &bytes, |span| &span.bytes) {
+                        paint(row, span);
+                    }
+                },
+            );
         }
     }
 
-    /// The two ends sorted, earliest first.
-    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.cursor {
-            (self.anchor, self.cursor)
-        } else {
-            (self.cursor, self.anchor)
+    fn visit_visual_rows(
+        &self,
+        document: &mut Document,
+        width: u16,
+        rows: Range<usize>,
+        mut visit: impl FnMut(usize, String, RowMapping, Range<usize>, usize),
+    ) {
+        let start = self.anchor.min(self.cursor);
+        let end = self.anchor.max(self.cursor);
+        for row in rows {
+            let Some(text) = document.row_text(row, width) else {
+                break;
+            };
+            let Some(mapping) = document.row_mapping(row, width) else {
+                break;
+            };
+            let from = boundary(&text, if row == start.0 { start.1 } else { 0 }, false);
+            let to = boundary(&text, if row == end.0 { end.1 } else { usize::MAX }, true);
+            visit(row, text, mapping, from.byte..to.byte, from.character);
         }
     }
 }
@@ -431,6 +758,45 @@ mod tests {
         selection.extend(0, 3);
         assert_eq!(selection.text(&mut document, 20), "👩‍💻");
         assert_eq!(selection.spans(&mut document, 20), vec![(0, 1..4)]);
+    }
+
+    #[test]
+    fn a_document_selection_copies_and_highlights_the_same_source_after_resize() {
+        use ratatui::style::Color;
+
+        let mut document = Document::new().with_cache_limit(0);
+        document.push_text("before before");
+        document.push_markdown("> a👩‍💻  words go\n> next line");
+        document.push_text("keep");
+        document.push_text("tail");
+        let mut selection = Selection::from_document(&mut document, 1, 4, 40).unwrap();
+        assert!(selection.extend_in_document(&mut document, 4, 2, 40));
+
+        // The narrow layout wraps the preceding block and the quote. The
+        // selected spaces now fall at a soft wrap and only one row is visible.
+        let width = 10;
+        let expected = "👩‍💻  words go\nnext line\nkeep\nta";
+        assert_eq!(selection.text(&mut document, width), expected);
+        assert_eq!(
+            selection.source(&mut document, width),
+            "👩‍💻  words go\n> next line\nkeep\nta"
+        );
+        let area = Rect::new(1, 1, width, 1);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 3));
+        let highlight = Style::new().fg(Color::Red);
+        selection.paint(&mut document, width, area, 3, &mut buffer, highlight);
+        let highlighted: Vec<_> = (0..12)
+            .filter(|&x| buffer[(x, 1)].style().fg == Some(Color::Red))
+            .collect();
+        assert_eq!(highlighted, (3..11).collect::<Vec<_>>());
+
+        document.append(1, " later");
+        document.push_text("after");
+        assert_eq!(selection.text(&mut document, width), expected);
+
+        document.replace(2, "lose");
+        assert!(selection.text(&mut document, width).is_empty());
+        assert!(selection.spans(&mut document, width).is_empty());
     }
 
     #[test]
