@@ -1,9 +1,10 @@
 //! A document that grows while the reader scrolls it.
 //!
-//! Blocks arrive one at a time from a worker, the way a transcript grows during
-//! a reply. Only the rows in the viewport are laid out, so the tail below the
-//! window costs nothing to paint. Page Up and Page Down move the window by a
-//! page; reaching the bottom follows the newest block again. Esc quits.
+//! A worker sends blocks and extends Markdown replies as they arrive. The
+//! document measures scroll offsets and keeps a bounded cache of painted rows.
+//! Page Up and Page Down scroll by a page. Reaching the bottom follows the
+//! stream again. When browsing earlier blocks, resizing restores the top row
+//! from its block and source location. Esc quits.
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,25 @@ use tokio::sync::mpsc;
 /// How often the worker adds a block.
 const TICK: Duration = Duration::from_millis(240);
 
+/// The worker sends new blocks and chunks of its current reply in order.
+enum Update {
+    Start(BlockKind, String),
+    Append(&'static str),
+}
+
+impl Update {
+    fn apply(self, document: &mut Document) {
+        match self {
+            Self::Start(kind, source) => {
+                document.push(kind, source);
+            }
+            Self::Append(chunk) => {
+                document.append(document.len() - 1, chunk);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let signal = TerminationSignal::new()?;
@@ -39,9 +59,8 @@ async fn main() -> Result<()> {
     let mut events = TerminalEvents::new(Vec::new());
     let mut clock = FrameClock::new();
     let mut size = terminal::size()?;
-    let mut document = Document::new();
+    let mut document = Document::new().with_cache_limit(256);
     document.push_markdown("# Streamed notes");
-    document.push_text("Each block arrives on its own and the window only lays out what it shows.");
     let status = Signal::new(String::new());
     let mut panel = Panel::new(view(&status));
     let mut offset = 0usize;
@@ -51,25 +70,31 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         for index in 0..400 {
             tokio::time::sleep(TICK).await;
-            let block = if index % 3 == 0 {
-                (
-                    BlockKind::Markdown,
-                    format!(
-                        "## Step {}\n\nMarkdown wraps at the width it is given.",
-                        index + 1
-                    ),
+            let kind = if index % 3 == 0 {
+                BlockKind::Markdown
+            } else {
+                BlockKind::Text
+            };
+            let source = if kind == BlockKind::Markdown {
+                format!(
+                    "## Step {}\n\nMarkdown wraps at the width it is given.\n\n",
+                    index + 1
                 )
             } else {
-                (
-                    BlockKind::Text,
-                    format!(
-                        "Plain block {} streams in without re-laying out the rest.",
-                        index + 1
-                    ),
-                )
+                format!("Plain block {}", index + 1)
             };
-            if tx.send(block).await.is_err() {
+            if tx.send(Update::Start(kind, source)).await.is_err() {
                 return;
+            }
+            if kind == BlockKind::Markdown {
+                tokio::time::sleep(TICK).await;
+                if tx
+                    .send(Update::Append("- A new chunk extends the current block."))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     });
@@ -77,6 +102,12 @@ async fn main() -> Result<()> {
     'ui: loop {
         for event in events.drain()? {
             if let Event::Resize(width, height) = event {
+                if !follow
+                    && size.0 != width
+                    && let Some(anchor) = document.anchor_at(offset, size.0)
+                {
+                    offset = document.resolve_anchor(&anchor, width).unwrap_or_default();
+                }
                 size = (width, height);
                 dirty = true;
                 continue;
@@ -106,8 +137,8 @@ async fn main() -> Result<()> {
             }
             refresh(&document, offset, max, &status);
         }
-        if let Ok(block) = stream.try_recv() {
-            document.push(block.0, &block.1);
+        if let Ok(update) = stream.try_recv() {
+            update.apply(&mut document);
             dirty = true;
         }
 
@@ -146,8 +177,8 @@ async fn main() -> Result<()> {
                 }
             }
             message = stream.recv() => {
-                if let Some((kind, source)) = message {
-                    document.push(kind, &source);
+                if let Some(update) = message {
+                    update.apply(&mut document);
                     dirty = true;
                 }
             }

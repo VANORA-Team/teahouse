@@ -1,21 +1,26 @@
 //! An ordered document of text and Markdown blocks laid out to rows.
 //!
-//! A [`Document`] caches the rows every block renders to at the width it was
-//! last laid out at. Appending a block or replacing one renders only that
-//! block, and a block whose source and width did not change keeps the same
-//! [`Arc`] of rows, so a caller can paint a frame without building rows it
-//! already has. A width change lays every block out again, because a block's
-//! wrapping depends on the width.
-//!
-//! A viewport can ask for only the rows it shows with [`Document::rows_from`],
-//! which leaves the blocks that begin after the window on their cached rows.
+//! The document measures block heights separately from its rendered rows. Once
+//! measured, a block's height still locates later rows after its paint data is
+//! evicted. The row budget applies to rendered blocks, including the source and
+//! link maps that accompany their rows.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
 use ratatui::{layout::Rect, text::Line};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::markdown::{self, MarkdownStyle};
-use crate::text::wrap_line;
+use crate::{
+    markdown::{
+        FenceRenderer, Link, MarkdownOptions, MarkdownRenderer, MarkdownSource, MarkdownState,
+        MarkdownStyle, MarkdownText, Rendered, RowMapping, SourceRow, SourceSpan,
+    },
+    text::{grapheme_width, wrap_tagged},
+};
 
 /// How a [`Document`] block turns its source into rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,109 +33,450 @@ pub enum BlockKind {
     Markdown,
 }
 
-/// One source block and the rows it last rendered to.
+/// A stable identifier within a [`Document`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BlockKey {
+    /// Assigned by [`Document::push`]. Generated keys are never reused after a clear.
+    Auto(u64),
+    /// Assigned by the host using [`Document::push_with_key`].
+    Host(String),
+}
+
+/// A document row expressed relative to its block, independent of scrolling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentAnchor {
+    block: BlockKey,
+    revision: u64,
+    line: usize,
+    source: SourceRow,
+    index_hint: usize,
+    source_revision: u64,
+    source_byte: Option<usize>,
+    continuation: usize,
+}
+
+impl DocumentAnchor {
+    /// The block that owned the row when this anchor was captured.
+    pub fn block(&self) -> &BlockKey {
+        &self.block
+    }
+
+    /// The content revision the source map describes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The revision of the source range. It survives appends and changes
+    /// when a replacement invalidates previously captured source positions.
+    pub fn source_revision(&self) -> u64 {
+        self.source_revision
+    }
+
+    /// The zero-based display row within the block at capture time.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// The original UTF-8 bytes behind the row. Markdown rows may share a
+    /// range when wrapped or laid out together as a table. An empty range
+    /// marks a blank row.
+    pub fn source(&self) -> &SourceRow {
+        &self.source
+    }
+}
+
+/// The latest complete boundary that can survive an append at the same width.
+#[derive(Clone, Debug, Default)]
+struct StablePrefix {
+    bytes: usize,
+    rows: usize,
+    markdown: Option<Box<MarkdownState>>,
+}
+
+#[derive(Clone, Debug)]
+struct Measurement {
+    width: u16,
+    revision: u64,
+    height: usize,
+    stable: StablePrefix,
+}
+
+// Keep a growable buffer for streaming. Only block_rows needs an immutable
+// snapshot of every row in the block.
+#[derive(Clone, Debug)]
+enum Lines {
+    Owned(Vec<Line<'static>>),
+    Shared(Arc<[Line<'static>]>),
+}
+
+impl Lines {
+    fn as_slice(&self) -> &[Line<'static>] {
+        match self {
+            Self::Owned(lines) => lines,
+            Self::Shared(lines) => lines,
+        }
+    }
+
+    fn shared(&mut self) -> &Arc<[Line<'static>]> {
+        if let Self::Owned(lines) = self {
+            *self = Self::Shared(Arc::from(std::mem::take(lines)));
+        }
+        let Self::Shared(lines) = self else {
+            unreachable!("rows were shared above")
+        };
+        lines
+    }
+
+    fn replace_tail(&mut self, first: usize, tail: Vec<Line<'static>>) {
+        if let Self::Shared(lines) = self {
+            *self = Self::Owned(lines[..first].to_vec());
+        }
+        if let Self::Owned(lines) = self {
+            lines.truncate(first);
+            lines.extend(tail);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedBlock {
+    width: u16,
+    revision: u64,
+    used: u64,
+    lines: Lines,
+    map: Vec<SourceRow>,
+    mappings: Vec<RowMapping>,
+    links: Vec<Link>,
+}
+
+impl CachedBlock {
+    fn len(&self) -> usize {
+        self.lines.as_slice().len()
+    }
+
+    fn replace_tail(&mut self, first: usize, tail: Rendered) {
+        self.lines.replace_tail(first, tail.lines);
+        self.map.truncate(first);
+        self.map.extend(tail.rows);
+        self.mappings.truncate(first);
+        self.mappings.extend(tail.mappings);
+        self.links
+            .truncate(self.links.partition_point(|link| link.row < first));
+        self.links.extend(tail.links);
+    }
+
+    fn first_row_of_source(&self, byte: usize) -> usize {
+        self.map.partition_point(|row| row.source.start < byte)
+    }
+
+    fn row_for_byte(
+        &self,
+        byte: usize,
+        source_byte: Option<usize>,
+        continuation: usize,
+    ) -> Option<usize> {
+        let last = self
+            .map
+            .partition_point(|row| row.source.start <= byte)
+            .checked_sub(1)?;
+        let range = &self.map[last].source;
+        if !range.contains(&byte) {
+            return None;
+        }
+        let first = self.first_row_of_source(range.start);
+        let fallback = first + continuation.min(last - first);
+        let Some(source_byte) = source_byte else {
+            return Some(fallback);
+        };
+        let contains = |row: usize| {
+            self.mappings[row]
+                .columns
+                .iter()
+                .any(|span| span.copy && span.source.contains(&source_byte))
+        };
+        if contains(fallback) {
+            Some(fallback)
+        } else {
+            (first..=last).find(|&row| contains(row)).or(Some(fallback))
+        }
+    }
+
+    fn link_at(&self, row: usize, column: usize) -> Option<String> {
+        let first = self.links.partition_point(|link| link.row < row);
+        self.links[first..]
+            .iter()
+            .take_while(|link| link.row == row)
+            .find(|link| link.columns.contains(&column))
+            .map(|link| link.url.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Block {
+    key: BlockKey,
     kind: BlockKind,
     source: String,
-    /// Bumped whenever `source` changes, so `laid_out` tells whether `rows`
-    /// still describe the current source.
     revision: u64,
-    rows: Arc<[Line<'static>]>,
-    /// The revision and width `rows` was rendered from, or `None` before the
-    /// first layout.
-    laid_out: Option<(u64, u16)>,
-    /// The layout call that last filled `rows`, so the cache budget can keep
-    /// what the current call needs and evict the rest by age.
-    used: u64,
-    /// For a markdown block, the source range every row came from, so a
-    /// selection can be handed back as the Markdown the author wrote.
-    map: Option<Arc<[markdown::SourceRow]>>,
-    /// For a markdown block, where each link label landed in its rows.
-    links: Arc<[markdown::Link]>,
+    // A replacement invalidates source positions. An append preserves the bytes
+    // those positions refer to, even though it changes the layout revision.
+    source_revision: u64,
+    measurement: Option<Measurement>,
+    cached: Option<CachedBlock>,
 }
 
 impl Block {
-    fn new(kind: BlockKind, source: impl Into<String>) -> Self {
-        Self {
-            kind,
-            source: source.into(),
-            revision: 0,
-            rows: Arc::from(Vec::new()),
-            laid_out: None,
-            used: 0,
-            map: None,
-            links: Arc::from(Vec::new()),
+    fn layout(&mut self, width: u16, paint: bool, geometry_width: Option<u16>) -> usize {
+        // A direct block read at another width must preserve heights the
+        // current document index may need again after a preceding edit.
+        let remember = geometry_width == Some(width)
+            || self
+                .measurement
+                .as_ref()
+                .is_none_or(|layout| Some(layout.width) != geometry_width);
+        let measured = self
+            .measurement
+            .as_ref()
+            .filter(|layout| layout.width == width);
+        if let Some(cached) = self
+            .cached
+            .as_ref()
+            .filter(|rows| rows.revision == self.revision && rows.width == width)
+        {
+            let height = cached.len();
+            if remember && !measured.is_some_and(|layout| layout.revision == self.revision) {
+                self.measurement = Some(Measurement {
+                    width,
+                    revision: self.revision,
+                    height,
+                    stable: StablePrefix::default(),
+                });
+            }
+            return height;
         }
-    }
 
-    /// The source behind rows `first..last` of this block.
-    ///
-    /// A text row maps to the source line it wraps, so any row of a wrapped
-    /// paragraph answers with that whole line. A markdown row answers with the
-    /// source its own render recorded, which keeps the markers the author
-    /// wrote and skips the blank rows a block introduces.
-    fn source_slice(&self, first: usize, last: usize, width: u16) -> String {
-        match self.kind {
-            BlockKind::Text => {
-                let mut row = 0;
-                let mut lines = Vec::new();
-                for line in self.source.split('\n') {
-                    let end = row + wrap_line(&Line::raw(line), usize::from(width)).len();
-                    if first < end && last > row {
-                        lines.push(line);
-                    }
-                    row = end;
-                }
-                lines.join("\n")
-            }
-            BlockKind::Markdown => {
-                let Some(map) = self.map.as_deref() else {
-                    return String::new();
-                };
-                let mut out = String::new();
-                let mut written = 0;
-                for source in map.iter().skip(first).take(last - first) {
-                    // Rows a block wrapped into repeat the same range.
-                    if source.source.is_empty() || source.source.start < written {
-                        continue;
-                    }
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    if let Some(text) = self.source.get(source.source.clone()) {
-                        out.push_str(text);
-                    }
-                    written = source.source.end;
-                }
-                out
-            }
-        }
-    }
-
-    /// Renders `rows` for `width` unless the cache already matches both this
-    /// block's revision and the width, which is what keeps an untouched block's
-    /// `Arc` shared between calls.
-    fn layout(&mut self, width: u16) {
-        if self.laid_out == Some((self.revision, width)) {
-            return;
-        }
-        let rows: Vec<Line<'static>> = match self.kind {
-            BlockKind::Text => self
-                .source
-                .split('\n')
-                .flat_map(|line| wrap_line(&Line::raw(line), usize::from(width)))
-                .collect(),
-            BlockKind::Markdown => {
-                let rendered = markdown::render(&self.source, width, &MarkdownStyle::default());
-                self.map = Some(Arc::from(rendered.rows));
-                self.links = Arc::from(rendered.links);
-                rendered.lines
-            }
+        // A geometry query can reuse a stable prefix with no painted rows in
+        // memory. To return its rows, we need the old render or a full layout.
+        let cached_prefix = measured.is_some_and(|layout| {
+            self.cached
+                .as_ref()
+                .is_some_and(|rows| rows.width == width && rows.revision == layout.revision)
+        });
+        let empty = StablePrefix::default();
+        let prefix = measured
+            .filter(|_| !paint || cached_prefix)
+            .map_or(&empty, |layout| &layout.stable);
+        let (first, tail, stable) = match self.kind {
+            BlockKind::Text => layout_text(&self.source, width, prefix),
+            BlockKind::Markdown => layout_markdown(&self.source, width, prefix),
         };
-        self.rows = Arc::from(rows);
-        self.laid_out = Some((self.revision, width));
+        let height = first + tail.lines.len();
+        if cached_prefix {
+            let cached = self.cached.as_mut().expect("cached prefix");
+            cached.replace_tail(first, tail);
+            cached.revision = self.revision;
+        } else if first == 0 {
+            self.cached = Some(CachedBlock {
+                width,
+                revision: self.revision,
+                used: 0,
+                lines: Lines::Owned(tail.lines),
+                map: tail.rows,
+                mappings: tail.mappings,
+                links: tail.links,
+            });
+        }
+        if remember {
+            self.measurement = Some(Measurement {
+                width,
+                revision: self.revision,
+                height,
+                stable,
+            });
+        }
+        height
     }
+
+    fn source_slice(&self, rows: Range<usize>) -> String {
+        let map = &self.cached.as_ref().expect("laid out block").map[rows];
+        if self.kind == BlockKind::Text {
+            let first = &map[0];
+            let start = if first.wrapped {
+                self.source[..first.source.start]
+                    .rfind('\n')
+                    .map_or(0, |i| i + 1)
+            } else {
+                first.source.start
+            };
+            let end = map.last().expect("nonempty row range").source.end;
+            let end = self.source[end..]
+                .find('\n')
+                .map_or(self.source.len(), |i| end + i);
+            return self.source[start..end].to_owned();
+        }
+
+        let mut out = String::new();
+        let mut written = 0;
+        for row in map {
+            if row.source.is_empty() || row.source.start < written {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if let Some(text) = self.source.get(row.source.clone()) {
+                out.push_str(text);
+            }
+            written = row.source.end;
+        }
+        out
+    }
+}
+
+fn layout_text(source: &str, width: u16, prefix: &StablePrefix) -> (usize, Rendered, StablePrefix) {
+    let mut rendered = Rendered::default();
+    let mut stable = prefix.clone();
+    let mut start = prefix.bytes;
+    for line in source[start..].split('\n') {
+        let end = start + line.len();
+        let mut previous_end = start;
+        let tags: Vec<_> = line
+            .grapheme_indices(true)
+            .map(|(byte, grapheme)| start + byte..start + byte + grapheme.len())
+            .collect();
+        for (index, (row, tags)) in wrap_tagged(&Line::raw(line), usize::from(width), &tags)
+            .into_iter()
+            .enumerate()
+        {
+            let range = tags
+                .first()
+                .zip(tags.last())
+                .map_or(start..start, |(first, last)| first.start..last.end);
+            let join = (index != 0).then(|| source[previous_end..range.start].to_owned());
+            previous_end = range.end;
+            let mut column = 0;
+            let mut byte = 0;
+            let columns = tags
+                .into_iter()
+                .filter_map(|source_range| {
+                    let width = grapheme_width(&source[source_range.clone()]);
+                    let span = SourceSpan {
+                        columns: column..column + width,
+                        bytes: byte..byte + source_range.len(),
+                        source: source_range,
+                        copy: true,
+                    };
+                    column = span.columns.end;
+                    byte = span.bytes.end;
+                    (width != 0).then_some(span)
+                })
+                .collect();
+            rendered.lines.push(row);
+            rendered.rows.push(SourceRow {
+                source: range,
+                wrapped: index != 0,
+                literal: false,
+            });
+            rendered.mappings.push(RowMapping { columns, join });
+        }
+        if end < source.len() {
+            start = end + 1;
+            stable.bytes = start;
+            stable.rows = prefix.rows + rendered.lines.len();
+        }
+    }
+    (prefix.rows, rendered, stable)
+}
+
+/// Document's default fences always keep their code rows verbatim.
+struct PlainFences;
+
+impl FenceRenderer for PlainFences {
+    fn render(&self, _: &str, _: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
+        None
+    }
+
+    fn can_replace(&self, _: &str) -> bool {
+        false
+    }
+}
+
+fn layout_markdown(
+    source: &str,
+    width: u16,
+    prefix: &StablePrefix,
+) -> (usize, Rendered, StablePrefix) {
+    let style = MarkdownStyle::default();
+    let renderer = MarkdownRenderer::new(&style, MarkdownOptions::default(), &PlainFences);
+    let rest = &source[prefix.bytes..];
+    let text = MarkdownText::new(rest);
+    let mut state = prefix.markdown.as_deref().cloned().unwrap_or_default();
+    let prepared = MarkdownSource::new(&text, &mut state, renderer);
+    if prefix.bytes != 0 && prepared.definitions_changed() {
+        // A new definition can rewrap rows or create links before the cut.
+        return layout_markdown(source, width, &StablePrefix::default());
+    }
+    let mut rendered = Rendered::default();
+    let mut stable = prefix.clone();
+    let mut line = 0;
+    let mut byte = 0;
+    // A terminal escape can swallow physical newlines during normalization,
+    // so in that case parser line counts cannot identify source byte cuts.
+    let mut can_checkpoint = !rest.contains('\x1b');
+    loop {
+        let in_fence = state.fence_open();
+        let segment = prepared.render(line, &mut state, usize::from(width), can_checkpoint);
+        let first_row = prefix.rows + rendered.lines.len();
+        rendered.lines.extend(segment.rendered.lines);
+        rendered
+            .rows
+            .extend(segment.rendered.rows.into_iter().map(|mut row| {
+                row.source.start += prefix.bytes;
+                row.source.end += prefix.bytes;
+                row
+            }));
+        rendered
+            .mappings
+            .extend(segment.rendered.mappings.into_iter().map(|mut mapping| {
+                for span in &mut mapping.columns {
+                    span.source.start += prefix.bytes;
+                    span.source.end += prefix.bytes;
+                }
+                mapping
+            }));
+        rendered
+            .links
+            .extend(segment.rendered.links.into_iter().map(|mut link| {
+                link.row += first_row;
+                link
+            }));
+        let Some(used) = segment.used_lines else {
+            break;
+        };
+        // HTML and display math can consume later source lines, including
+        // fence-looking lines that the reference prepass sees as fences. Leave
+        // those constructs in the reparsed tail. A single cut within an open
+        // plain fence corresponds to a completed code line.
+        let code_line = used == 1 && in_fence && state.fence_open();
+        for source_line in rest[byte..].split_inclusive('\n').take(used) {
+            byte += source_line.len();
+            let trimmed =
+                source_line.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+            if !code_line && trimmed.starts_with(['<', '$', '\\']) {
+                can_checkpoint = false;
+            }
+        }
+        line += used;
+        // A blank line can still become a table header when its successor
+        // gains a delimiter. A complete successor fixes that lookahead.
+        if can_checkpoint && (state.fence_open() || rest[byte..].contains('\n')) {
+            stable = StablePrefix {
+                bytes: prefix.bytes + byte,
+                rows: prefix.rows + rendered.lines.len(),
+                markdown: Some(Box::new(state.clone())),
+            };
+        }
+    }
+    (prefix.rows, rendered, stable)
 }
 
 /// An ordered list of blocks that lays out incrementally.
@@ -143,26 +489,37 @@ impl Block {
 /// assert_eq!(rows, ["alpha", "beta", "Title"]);
 /// ```
 ///
-/// Only one width is cached per block: calling [`Self::rows`] at a different
-/// width renders every block again, including at a width the document used
-/// earlier.
+/// A block retains rows for a single width. The document measures offsets on
+/// demand at the width of the current window or geometry query.
 #[derive(Clone, Debug)]
 pub struct Document {
     blocks: Vec<Block>,
-    /// The most rows the cache may hold between calls; `usize::MAX` by
-    /// default. A call keeps the blocks it laid out even when they alone
-    /// exceed it, so the window a caller asked for is always returned.
+    keys: HashMap<BlockKey, usize>,
+    next_revision: u64,
+    width: Option<u16>,
+    /// Starts of measured blocks followed by the end of the measured prefix.
+    offsets: Vec<usize>,
     cache_limit: usize,
-    /// Counts layout calls; a block's `used` is the call that filled it.
-    call: u64,
+    cached_rows: usize,
+    access: u64,
+    evictable: BTreeSet<(u64, usize)>,
+    /// Result blocks stay out of the eviction order until the call returns.
+    retained: Vec<(u64, usize)>,
 }
 
 impl Default for Document {
     fn default() -> Self {
         Self {
             blocks: Vec::new(),
+            keys: HashMap::new(),
+            next_revision: 0,
+            width: None,
+            offsets: vec![0],
             cache_limit: usize::MAX,
-            call: 0,
+            cached_rows: 0,
+            access: 0,
+            evictable: BTreeSet::new(),
+            retained: Vec::new(),
         }
     }
 }
@@ -173,12 +530,14 @@ impl Document {
         Self::default()
     }
 
-    /// Bound the rows the cache keeps between calls.
+    /// Bound the rows kept between calls, evicting whole blocks by least
+    /// recent use. By default the budget is unlimited.
     ///
-    /// A limit smaller than the document evicts the least recently laid out
-    /// blocks once a call returns, while the blocks that call laid out stay, so
-    /// a window is always available even when it alone exceeds the limit. A
-    /// limit of zero keeps only the latest call's rows.
+    /// The blocks whose rows or row mappings a call returns stay cached, even
+    /// if those blocks alone exceed the budget. A limit of zero retains only
+    /// those blocks. Geometry, search, source and link queries return within
+    /// the budget. The budget counts rows and their maps separately from source
+    /// text and layout measurements.
     pub fn with_cache_limit(mut self, rows: usize) -> Self {
         self.set_cache_limit(rows);
         self
@@ -187,70 +546,148 @@ impl Document {
     /// Change the cache budget, evicting what no longer fits.
     pub fn set_cache_limit(&mut self, rows: usize) {
         self.cache_limit = rows;
-        // This is a new cache-management call, not a continuation of the last
-        // layout call whose blocks were protected while its result was built.
-        self.begin_call();
-        self.enforce_cache();
+        self.trim_cache();
     }
 
-    /// The rows currently held for blocks whose cache is filled.
+    /// The number of rendered rows currently held by the document.
     pub fn cached_rows(&self) -> usize {
-        self.blocks.iter().map(|block| block.rows.len()).sum()
+        self.cached_rows
     }
 
-    /// Lay out a block without marking its rows as part of the call's result.
-    /// Geometry-only prefixes use this so they do not pin the cache.
-    fn layout_only(&mut self, index: usize, width: u16) {
-        self.blocks[index].layout(width);
-    }
-
-    /// Mark a block whose rows are needed by the current call's result.
-    fn retain(&mut self, index: usize) {
-        self.blocks[index].used = self.call;
-    }
-
-    /// Lay one block out as part of the current call.
-    fn lay(&mut self, index: usize, width: u16) {
-        self.layout_only(index, width);
-        self.retain(index);
-    }
-
-    /// Evict the least recently laid out blocks until the cache fits, keeping
-    /// everything the current call touched.
-    fn enforce_cache(&mut self) {
-        let mut cached = self.cached_rows();
-        while cached > self.cache_limit {
-            let victim = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| block.used != self.call && !block.rows.is_empty())
-                .min_by_key(|(_, block)| block.used)
-                .map(|(index, _)| index);
-            let Some(index) = victim else {
-                break;
-            };
-            cached -= self.blocks[index].rows.len();
-            self.blocks[index].rows = Arc::from(Vec::new());
-            self.blocks[index].laid_out = None;
-            self.blocks[index].map = None;
-            self.blocks[index].links = Arc::from(Vec::new());
+    fn discard(&mut self, index: usize) {
+        if let Some(rows) = self.blocks[index].cached.take() {
+            self.cached_rows -= rows.len();
+            self.evictable.remove(&(rows.used, index));
         }
     }
 
-    /// Start a layout call, which protects the blocks it fills from eviction.
-    fn begin_call(&mut self) {
-        self.call = self.call.wrapping_add(1);
+    fn trim_cache(&mut self) {
+        while self.cached_rows > self.cache_limit {
+            let Some((_, index)) = self.evictable.pop_first() else {
+                break;
+            };
+            self.discard(index);
+        }
+    }
+
+    fn retain(&mut self, index: usize) {
+        let cached = self.blocks[index].cached.as_ref().expect("laid out block");
+        let entry = (cached.used, index);
+        if self.evictable.remove(&entry) {
+            self.retained.push(entry);
+        }
+    }
+
+    fn finish_window(&mut self) {
+        self.trim_cache();
+        self.evictable.extend(self.retained.drain(..));
+    }
+
+    fn paint_block(&mut self, index: usize, width: u16) -> &mut CachedBlock {
+        self.layout_block(index, width, true);
+        self.blocks[index].cached.as_mut().expect("laid out block")
+    }
+
+    fn layout_block(&mut self, index: usize, width: u16, paint: bool) -> usize {
+        let block = &mut self.blocks[index];
+        if !paint
+            && let Some(layout) = block
+                .measurement
+                .as_ref()
+                .filter(|entry| entry.width == width && entry.revision == block.revision)
+        {
+            return layout.height;
+        }
+        let old = block
+            .cached
+            .as_ref()
+            .map(|cached| (cached.used, cached.len()));
+        let height = block.layout(width, paint, self.width);
+        if let Some(cached) = block
+            .cached
+            .as_mut()
+            .filter(|rows| rows.width == width && rows.revision == block.revision)
+        {
+            if let Some((used, len)) = old {
+                self.cached_rows -= len;
+                self.evictable.remove(&(used, index));
+            }
+            cached.used = self.access;
+            self.access += 1;
+            self.cached_rows += cached.len();
+            if cached.len() != 0 {
+                self.evictable.insert((cached.used, index));
+            }
+        }
+        height
+    }
+
+    fn set_width(&mut self, width: u16) {
+        if self.width != Some(width) {
+            self.width = Some(width);
+            self.offsets.truncate(1);
+        }
+    }
+
+    fn measure_next(&mut self, width: u16) -> usize {
+        let index = self.offsets.len() - 1;
+        let end = self.offsets[index] + self.layout_block(index, width, false);
+        self.offsets.push(end);
+        end
+    }
+
+    fn measure_to(&mut self, index: usize, width: u16) -> usize {
+        self.set_width(width);
+        while self.offsets.len() <= index {
+            self.measure_next(width);
+            self.trim_cache();
+        }
+        self.offsets[index]
+    }
+
+    fn locate(&mut self, row: usize, width: u16) -> Option<usize> {
+        self.set_width(width);
+        while self.offsets.last().copied()? <= row {
+            if self.offsets.len() > self.len() {
+                return None;
+            }
+            if self.measure_next(width) > row {
+                // Leave the destination ready for a caller that needs its rows.
+                break;
+            }
+            self.trim_cache();
+        }
+        // Equal offsets denote empty blocks. The last equal offset skips them.
+        Some(self.offsets.partition_point(|offset| *offset <= row) - 1)
+    }
+
+    fn revision(&mut self) -> u64 {
+        let revision = self.next_revision;
+        self.next_revision += 1;
+        revision
+    }
+
+    fn push_block(&mut self, key: BlockKey, kind: BlockKind, source: String) {
+        let revision = self.revision();
+        self.keys.insert(key.clone(), self.len());
+        self.blocks.push(Block {
+            key,
+            kind,
+            source,
+            revision,
+            source_revision: revision,
+            measurement: None,
+            cached: None,
+        });
     }
 
     /// Appends a block of `kind` whose source is `source`.
     pub fn push(&mut self, kind: BlockKind, source: impl Into<String>) -> &mut Self {
-        self.blocks.push(Block::new(kind, source));
+        self.push_block(BlockKey::Auto(self.next_revision), kind, source.into());
         self
     }
 
-    /// Appends a block of plain text, which wraps at spaces and keeps markup as
-    /// written.
+    /// Appends a block of plain text, which wraps at spaces and keeps markup as written.
     pub fn push_text(&mut self, source: impl Into<String>) -> &mut Self {
         self.push(BlockKind::Text, source)
     }
@@ -260,21 +697,92 @@ impl Document {
         self.push(BlockKind::Markdown, source)
     }
 
-    /// Replaces the source of the block at `index`, which renders again on the
-    /// next layout. Other blocks keep their rows.
+    /// Appends a block with a host-assigned key. Returns `false` if that key
+    /// is already present.
+    pub fn push_with_key(
+        &mut self,
+        key: impl Into<String>,
+        kind: BlockKind,
+        source: impl Into<String>,
+    ) -> bool {
+        let key = BlockKey::Host(key.into());
+        if self.keys.contains_key(&key) {
+            return false;
+        }
+        self.push_block(key, kind, source.into());
+        true
+    }
+
+    /// The width-independent key of the block at `index`.
+    pub fn block_key(&self, index: usize) -> Option<&BlockKey> {
+        self.blocks.get(index).map(|block| &block.key)
+    }
+
+    /// The current index of a block, without laying it out.
+    pub fn index_of_block(&self, key: &BlockKey) -> Option<usize> {
+        self.keys.get(key).copied()
+    }
+
+    /// The current content revision of the block at `index`.
+    pub fn block_revision(&self, index: usize) -> Option<u64> {
+        self.blocks.get(index).map(|block| block.revision)
+    }
+
+    /// The revision for source positions in the block. Extending the source
+    /// preserves this revision. Other replacements advance it.
+    pub fn block_source_revision(&self, index: usize) -> Option<u64> {
+        self.blocks.get(index).map(|block| block.source_revision)
+    }
+
+    /// The current UTF-8 source of the block at `index`.
+    pub fn block_source(&self, index: usize) -> Option<&str> {
+        self.blocks.get(index).map(|block| block.source.as_str())
+    }
+
+    /// Replaces the source at `index`, preserving its block key. A replacement
+    /// that extends the old source may reuse a stable prefix at the same width.
     ///
-    /// Returns `false` when `index` is past the last block, leaving the document
-    /// unchanged.
+    /// Returns `false` if the block is absent.
     pub fn replace(&mut self, index: usize, source: impl Into<String>) -> bool {
         let Some(block) = self.blocks.get_mut(index) else {
             return false;
         };
-        block.source = source.into();
-        block.revision += 1;
+        let source = source.into();
+        let extended = source.len() > block.source.len() && source.starts_with(&block.source);
+        block.source = source;
+        self.invalidate(index, extended);
         true
     }
 
-    /// The number of blocks, not the number of rows they render to.
+    /// Appends to the source of the block at `index`. Completed source prefixes
+    /// can keep their layout at the same width. An empty append leaves the
+    /// revision unchanged.
+    ///
+    /// Returns `false` if the block is absent.
+    pub fn append(&mut self, index: usize, suffix: &str) -> bool {
+        let Some(block) = self.blocks.get_mut(index) else {
+            return false;
+        };
+        if !suffix.is_empty() {
+            block.source.push_str(suffix);
+            self.invalidate(index, true);
+        }
+        true
+    }
+
+    fn invalidate(&mut self, index: usize, extended: bool) {
+        let revision = self.revision();
+        let block = &mut self.blocks[index];
+        block.revision = revision;
+        self.offsets.truncate(index + 1);
+        if !extended {
+            block.source_revision = revision;
+            block.measurement = None;
+            self.discard(index);
+        }
+    }
+
+    /// The number of blocks, regardless of their heights.
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
@@ -286,238 +794,226 @@ impl Document {
     /// Removes every block.
     pub fn clear(&mut self) -> &mut Self {
         self.blocks.clear();
+        self.keys.clear();
+        self.offsets.truncate(1);
+        self.evictable.clear();
+        self.cached_rows = 0;
         self
     }
 
     /// Every block's rows in document order, laid out at `width` columns.
-    ///
-    /// Only the blocks whose source or width changed since the last call render
-    /// again; the rest contribute their cached rows.
     pub fn rows(&mut self, width: u16) -> Vec<Line<'static>> {
-        self.begin_call();
-        for index in 0..self.blocks.len() {
-            self.lay(index, width);
+        self.set_width(width);
+        let mut rows = Vec::new();
+        for index in 0..self.len() {
+            rows.extend_from_slice(self.paint_block(index, width).lines.as_slice());
+            if self.offsets.len() == index + 1 {
+                self.offsets.push(rows.len());
+            }
+            self.retain(index);
         }
-        self.enforce_cache();
-        let mut rows = Vec::with_capacity(self.cached_rows());
-        for block in &self.blocks {
-            rows.extend_from_slice(&block.rows);
-        }
+        self.finish_window();
         rows
     }
 
     /// The cached rows of the block at `index`, laid out at `width`, or `None`
-    /// when `index` is past the last block.
+    /// if the block is absent.
     ///
-    /// An unchanged block hands back the same [`Arc`] on every call, so a caller
-    /// can compare pointers to tell whether rows still describe the source.
+    /// A block with a matching render cache hands back the same [`Arc`]. This
+    /// can build a new contiguous snapshot after appending to the block.
     pub fn block_rows(&mut self, index: usize, width: u16) -> Option<&Arc<[Line<'static>]>> {
-        if index >= self.blocks.len() {
+        if index >= self.len() {
+            self.trim_cache();
             return None;
         }
-        self.begin_call();
-        self.lay(index, width);
-        self.enforce_cache();
-        self.blocks.get(index).map(|block| &block.rows)
+        self.paint_block(index, width);
+        self.retain(index);
+        self.finish_window();
+        Some(self.blocks[index].cached.as_mut()?.lines.shared())
     }
 
-    /// The number of rows every block renders to at `width`.
-    ///
-    /// A block whose cached rows already match `width` is counted without
-    /// rendering again; the rest render here, the same work [`Self::rows`]
-    /// would do.
+    /// The total number of rows at `width`. Previously measured heights are
+    /// available even when their rendered rows have been evicted.
     pub fn line_count(&mut self, width: u16) -> usize {
-        self.begin_call();
-        for index in 0..self.blocks.len() {
-            self.lay(index, width);
-        }
-        let count = self.cached_rows();
-        self.enforce_cache();
+        let count = self.measure_to(self.len(), width);
+        self.trim_cache();
         count
     }
 
-    /// The rows in `start..start + count` of the document laid out at `width`,
-    /// in document order. The result is shorter than `count` when the window
-    /// runs past the last row, and empty when `start` is at or past it.
+    /// The rows in `start..start + count` at `width`, in document order.
+    /// The result ends at the last row when the window extends past it.
     ///
-    /// The window renders only the blocks it reaches: a block that begins at
-    /// or after its last row keeps the rows it already had. A block before the
-    /// window still renders when its rows are not cached at `width`, because
-    /// its height is what puts the window at `start`.
+    /// Earlier blocks only need measuring if their heights are unknown, and
+    /// blocks after the window are left untouched.
     pub fn rows_from(&mut self, start: usize, count: usize, width: u16) -> Vec<Line<'static>> {
         let mut rows = Vec::new();
-        self.begin_call();
-        if count == 0 {
-            self.enforce_cache();
-            return rows;
-        }
         let end = start.saturating_add(count);
-        let mut row = 0;
-        for index in 0..self.blocks.len() {
-            self.layout_only(index, width);
-            let block_end = row + self.blocks[index].rows.len();
-            if block_end > start && row < end {
-                self.retain(index);
-                let block = &self.blocks[index];
-                let first = start.saturating_sub(row);
-                let last = block.rows.len().min(end - row);
-                rows.extend_from_slice(&block.rows[first..last]);
-            }
-            row = block_end;
-            if row >= end {
+        let mut row = start;
+        while row < end {
+            let Some(index) = self.locate(row, width) else {
                 break;
-            }
+            };
+            let start = self.offsets[index];
+            let stop = end.min(self.offsets[index + 1]);
+            let lines = self.paint_block(index, width).lines.as_slice();
+            rows.extend_from_slice(&lines[row - start..stop - start]);
+            self.retain(index);
+            row = stop;
         }
-        self.enforce_cache();
+        self.finish_window();
         rows
     }
 
-    /// The plain text of the row at `row` when it is laid out at `width`.
-    ///
-    /// A caller copying a selection or reporting what it found reads rows
-    /// through this, so the text always matches what was painted.
+    /// The plain text painted at `row` when laid out at `width`.
     pub fn row_text(&mut self, row: usize, width: u16) -> Option<String> {
-        self.begin_call();
-        let mut start = 0;
-        let mut text = None;
-        for index in 0..self.blocks.len() {
-            self.layout_only(index, width);
-            let end = start + self.blocks[index].rows.len();
-            if row < end {
-                self.retain(index);
-                text = self.blocks[index]
-                    .rows
-                    .get(row - start)
-                    .map(ToString::to_string);
-                break;
-            }
-            start = end;
-        }
-        self.enforce_cache();
+        let text = self.locate(row, width).map(|index| {
+            let local = row - self.offsets[index];
+            let text = self.paint_block(index, width).lines.as_slice()[local].to_string();
+            self.retain(index);
+            text
+        });
+        self.finish_window();
         text
     }
 
     /// The rows that contain `needle`, compared without case, laid out at
-    /// `width`.
-    ///
-    /// Every block is laid out to answer this, because a block's rows are what
-    /// search reads; a viewport that only paints a window still pays for the
-    /// whole document here.
+    /// `width`. Search reads the rendered text of every block and keeps the
+    /// render cache within the row budget.
     pub fn find(&mut self, needle: &str, width: u16) -> Vec<usize> {
         let needle = needle.to_lowercase();
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        self.begin_call();
         let mut found = Vec::new();
-        let mut row = 0;
-        for index in 0..self.blocks.len() {
-            self.lay(index, width);
-            for line in self.blocks[index].rows.iter() {
-                if line.to_string().to_lowercase().contains(&needle) {
-                    found.push(row);
+        if !needle.is_empty() {
+            self.set_width(width);
+            let mut start = 0;
+            for index in 0..self.len() {
+                let lines = self.paint_block(index, width).lines.as_slice();
+                found.extend(lines.iter().enumerate().filter_map(|(i, line)| {
+                    line.to_string()
+                        .to_lowercase()
+                        .contains(&needle)
+                        .then_some(start + i)
+                }));
+                start += lines.len();
+                if self.offsets.len() == index + 1 {
+                    self.offsets.push(start);
                 }
-                row += 1;
+                self.trim_cache();
             }
         }
-        self.enforce_cache();
+        self.trim_cache();
         found
     }
 
-    /// The first row at or after `row` that contains `needle`, wrapping to the
-    /// top when the search reaches the end.
-    ///
-    /// This is what a search prompt advances through; each step lays the
-    /// document out, so a caller that steps repeatedly pays for the search
-    /// each time.
+    /// The first matching row at or after `row`, wrapping to the top.
     pub fn find_from(&mut self, needle: &str, row: usize, width: u16) -> Option<usize> {
-        let found = self.find(needle, width);
-        found
-            .iter()
-            .copied()
-            .find(|match_row| *match_row >= row)
-            .or_else(|| found.first().copied())
+        let needle = needle.to_lowercase();
+        let found = (!needle.is_empty()).then(|| {
+            self.find_in(&needle, row..usize::MAX, width, false)
+                .or_else(|| self.find_in(&needle, 0..row, width, false))
+        });
+        self.trim_cache();
+        found.flatten()
     }
 
-    /// The last row before `row` that contains `needle`, wrapping to the
-    /// bottom when the search reaches the top.
+    /// The last matching row before `row`, wrapping to the bottom.
     pub fn find_before(&mut self, needle: &str, row: usize, width: u16) -> Option<usize> {
-        let found = self.find(needle, width);
-        found
-            .iter()
-            .copied()
-            .rev()
-            .find(|match_row| *match_row < row)
-            .or_else(|| found.last().copied())
+        let needle = needle.to_lowercase();
+        let found = (!needle.is_empty()).then(|| {
+            self.find_in(&needle, 0..row, width, true)
+                .or_else(|| self.find_in(&needle, row..usize::MAX, width, true))
+        });
+        self.trim_cache();
+        found.flatten()
     }
 
-    /// The source behind rows `rows` laid out at `width`.
-    ///
-    /// A markdown block answers with the Markdown the author wrote, which is
-    /// what copying a selection as source needs; a text block answers with the
-    /// lines those rows wrap. Blank rows contribute nothing, and a range that
-    /// crosses blocks joins their sources in document order.
-    pub fn source_of(&mut self, rows: std::ops::Range<usize>, width: u16) -> String {
-        self.begin_call();
-        let mut start = 0;
-        let mut parts = Vec::new();
-        for index in 0..self.blocks.len() {
-            self.layout_only(index, width);
-            let end = start + self.blocks[index].rows.len();
-            let first = rows.start.max(start);
-            let last = rows.end.min(end);
-            if first < last {
-                self.retain(index);
-                let block = &self.blocks[index];
-                let slice = block.source_slice(first - start, last - start, width);
-                if !slice.is_empty() {
-                    parts.push(slice);
+    fn find_in(
+        &mut self,
+        needle: &str,
+        range: Range<usize>,
+        width: u16,
+        backwards: bool,
+    ) -> Option<usize> {
+        let mut row = if backwards {
+            range.end.checked_sub(1)?
+        } else {
+            range.start
+        };
+        while range.contains(&row) {
+            let index = match self.locate(row, width) {
+                Some(index) => index,
+                // A backwards seek past the document starts from its last row.
+                None if backwards => {
+                    row = self.offsets.last()?.checked_sub(1)?;
+                    continue;
                 }
+                None => return None,
+            };
+            let block_start = self.offsets[index];
+            let block_end = self.offsets[index + 1];
+            let (start, end) = if backwards {
+                (range.start.max(block_start), row + 1)
+            } else {
+                (row, range.end.min(block_end))
+            };
+            let lines = &self.paint_block(index, width).lines.as_slice()
+                [start - block_start..end - block_start];
+            let matches = |line: &Line<'_>| line.to_string().to_lowercase().contains(needle);
+            let found = if backwards {
+                lines.iter().rposition(matches)
+            } else {
+                lines.iter().position(matches)
+            };
+            self.trim_cache();
+            if let Some(found) = found {
+                return Some(start + found);
             }
-            start = end;
-            if start >= rows.end {
-                break;
-            }
+            row = if backwards {
+                start.checked_sub(1)?
+            } else {
+                end
+            };
         }
-        self.enforce_cache();
+        None
+    }
+
+    /// The original source behind `rows` at `width`. A wrapped row contributes
+    /// its whole source line or Markdown range. A range that crosses blocks
+    /// joins their source in document order.
+    pub fn source_of(&mut self, rows: Range<usize>, width: u16) -> String {
+        let mut parts = Vec::new();
+        let mut row = rows.start;
+        while row < rows.end {
+            let Some(index) = self.locate(row, width) else {
+                break;
+            };
+            let start = self.offsets[index];
+            let stop = rows.end.min(self.offsets[index + 1]);
+            self.paint_block(index, width);
+            let slice = self.blocks[index].source_slice(row - start..stop - start);
+            if !slice.is_empty() {
+                parts.push(slice);
+            }
+            self.trim_cache();
+            row = stop;
+        }
+        self.trim_cache();
         parts.join("\n")
     }
 
     /// The destination of the link painted at `row` and display `column`, when
     /// one is there.
-    ///
-    /// The link comes from the block that owns the row, so a click lands on the
-    /// destination that block's own render recorded, wherever the document
-    /// scrolled to.
     pub fn link_at(&mut self, row: usize, column: usize, width: u16) -> Option<String> {
-        self.begin_call();
-        let mut start = 0;
-        let mut found = None;
-        for index in 0..self.blocks.len() {
-            self.layout_only(index, width);
-            let end = start + self.blocks[index].rows.len();
-            if row < end {
-                self.retain(index);
-                let local = row - start;
-                found = self.blocks[index]
-                    .links
-                    .iter()
-                    .find(|link| link.row == local && link.columns.contains(&column))
-                    .map(|link| link.url.clone());
-                break;
-            }
-            start = end;
-        }
-        self.enforce_cache();
+        let found = self.locate(row, width).and_then(|index| {
+            let local = row - self.offsets[index];
+            self.paint_block(index, width).link_at(local, column)
+        });
+        self.trim_cache();
         found
     }
 
-    /// The destination of the link under a terminal point in a scrolled
-    /// window, when one is painted there.
+    /// The destination of the link under a terminal point in a scrolled window.
     ///
-    /// `window` is where the viewport sits and `offset` is the document row it
-    /// starts at, the same pair [`crate::Selection::paint`] takes, so a click
-    /// and the highlight it belongs to agree on the mapping.
+    /// `window` and `offset` are the same pair [`crate::Selection::paint`] takes.
     pub fn link_at_screen(
         &mut self,
         column: u16,
@@ -528,32 +1024,114 @@ impl Document {
     ) -> Option<String> {
         if column < window.x || column >= window.right() || row < window.y || row >= window.bottom()
         {
+            self.trim_cache();
             return None;
         }
-        let document_row = offset + usize::from(row - window.y);
+        let document_row = offset.saturating_add(usize::from(row - window.y));
         let document_column = usize::from(column - window.x);
         self.link_at(document_row, document_column, width)
     }
 
-    /// The index of the first row the block at `index` starts on at `width`, or
-    /// `None` when `index` is past the last block.
-    ///
-    /// Only the blocks before `index` are laid out to find the offset, so this
-    /// block and the ones after it keep their cached rows.
+    /// The first row of the block at `index` laid out at `width`. Only earlier
+    /// blocks need to be measured.
     pub fn row_of_block(&mut self, index: usize, width: u16) -> Option<usize> {
-        if index >= self.blocks.len() {
-            return None;
+        let row = (index < self.len()).then(|| self.measure_to(index, width));
+        self.trim_cache();
+        row
+    }
+
+    /// The cell and UTF-8 source mapping for a row at `width`. The source
+    /// offsets are relative to the owning block. Use [`Self::anchor_at`] to
+    /// identify that block and its source revision.
+    pub fn row_mapping(&mut self, row: usize, width: u16) -> Option<RowMapping> {
+        let mapping = self.locate(row, width).map(|index| {
+            let local = row - self.offsets[index];
+            let mapping = self.paint_block(index, width).mappings[local].clone();
+            self.retain(index);
+            mapping
+        });
+        self.finish_window();
+        mapping
+    }
+
+    /// Captures a row for later reading-position restoration or source selection.
+    /// A selection can compare the returned [`DocumentAnchor::source_revision`]
+    /// with [`Self::block_source_revision`] before reading its range.
+    pub fn anchor_at(&mut self, row: usize, width: u16) -> Option<DocumentAnchor> {
+        let result = self.locate(row, width).map(|index| {
+            let line = row - self.offsets[index];
+            let cached = self.paint_block(index, width);
+            let source = cached.map[line].clone();
+            let continuation = line - cached.first_row_of_source(source.source.start);
+            let source_byte = cached.mappings[line]
+                .columns
+                .iter()
+                .find(|span| span.copy && !span.source.is_empty())
+                .map(|span| span.source.start);
+            let block = &self.blocks[index];
+            let anchor = DocumentAnchor {
+                block: block.key.clone(),
+                revision: block.revision,
+                line,
+                source,
+                index_hint: index,
+                source_revision: block.source_revision,
+                source_byte,
+                continuation,
+            };
+            self.retain(index);
+            anchor
+        });
+        self.finish_window();
+        result
+    }
+
+    /// Resolves a reading anchor at `width`. A surviving block uses the source
+    /// position when it can, or clamps the old block-relative row to its height.
+    /// If that block is absent or empty, picks the nearest following row at
+    /// its original slot, then the start of the preceding nonempty block.
+    ///
+    /// For source selection, validate the revision independently of this
+    /// reading-position fallback.
+    pub fn resolve_anchor(&mut self, anchor: &DocumentAnchor, width: u16) -> Option<usize> {
+        let row = if let Some(index) = self.index_of_block(&anchor.block) {
+            let start = self.measure_to(index, width);
+            let end = if self.offsets.len() == index + 1 {
+                self.measure_next(width)
+            } else {
+                self.offsets[index + 1]
+            };
+            if start == end {
+                self.neighbor_row(start, width)
+            } else {
+                let local = if self.blocks[index].source_revision == anchor.source_revision
+                    && !anchor.source.source.is_empty()
+                {
+                    self.paint_block(index, width).row_for_byte(
+                        anchor.source.source.start,
+                        anchor.source_byte,
+                        anchor.continuation,
+                    )
+                } else {
+                    None
+                };
+                Some(start + local.unwrap_or_else(|| anchor.line.min(end - start - 1)))
+            }
+        } else {
+            let start = self.measure_to(anchor.index_hint.min(self.len()), width);
+            self.neighbor_row(start, width)
+        };
+        self.trim_cache();
+        row
+    }
+
+    fn neighbor_row(&mut self, row: usize, width: u16) -> Option<usize> {
+        if self.locate(row, width).is_some() {
+            Some(row)
+        } else {
+            let last = row.checked_sub(1)?;
+            self.locate(last, width).map(|index| self.offsets[index])
         }
-        self.begin_call();
-        for before in 0..index {
-            self.layout_only(before, width);
-        }
-        let row = self.blocks[..index]
-            .iter()
-            .map(|block| block.rows.len())
-            .sum();
-        self.enforce_cache();
-        Some(row)
     }
 }
 
@@ -687,15 +1265,22 @@ mod tests {
 
     #[test]
     fn line_count_counts_the_rows_every_block_renders_to() {
-        let mut document = Document::new();
+        let mut document = Document::new().with_cache_limit(1);
         document
             .push_text("alpha beta")
             .push_markdown("# Title\n\nbody")
             .push_text("delta");
         assert_eq!(document.line_count(6), 6);
+        assert!(
+            document.cached_rows() <= 1,
+            "geometry returns no rendered rows"
+        );
         assert_eq!(text_rows(&mut document, 6).len(), 6);
-        // Only one width stays cached, so the count follows the new wrapping.
         assert_eq!(document.line_count(20), 5);
+        assert!(
+            document.cached_rows() <= 1,
+            "a resize respects the budget too"
+        );
     }
 
     #[test]
@@ -837,6 +1422,28 @@ mod tests {
         assert_eq!(document.cached_rows(), 1);
     }
 
+    // A block queried at another width keeps its rows when a deep window can
+    // locate its start using heights already measured at the window's width.
+    #[test]
+    fn a_deep_window_reuses_measured_heights_independently_of_rendered_rows() {
+        let mut document = Document::new().with_cache_limit(2);
+        document
+            .push_text("alpha beta")
+            .push_text("middle")
+            .push_text("last");
+        assert_eq!(document.line_count(6), 4);
+        let wide = document.block_rows(0, 20).unwrap().clone();
+        assert_eq!(window_rows(&mut document, 3, 1, 6), ["last"]);
+        assert_eq!(document.cached_rows(), 2);
+        assert!(Arc::ptr_eq(&wide, document.block_rows(0, 20).unwrap()));
+
+        document.set_cache_limit(5);
+        let middle = document.block_rows(1, 20).unwrap().clone();
+        assert!(document.replace(0, "a\nb\nc"));
+        assert_eq!(window_rows(&mut document, 4, 1, 6), ["last"]);
+        assert!(Arc::ptr_eq(&middle, document.block_rows(1, 20).unwrap()));
+    }
+
     #[test]
     fn reading_one_deep_row_does_not_pin_its_geometry_prefix() {
         let mut document = Document::new().with_cache_limit(0);
@@ -888,12 +1495,15 @@ mod tests {
 
     #[test]
     fn search_reports_every_matching_row_without_case() {
-        let mut document = Document::new();
+        let mut document = Document::new().with_cache_limit(1);
         document.push_text("Alpha");
         document.push_markdown("middle\n\nalpha again");
-        // "Alpha" is row 0; the markdown is "middle", a blank row, then the
-        // line that matches again.
+        // "Alpha" is row 0, and the second match follows a blank row.
         assert_eq!(document.find("ALPHA", 20), vec![0, 3]);
+        assert!(
+            document.cached_rows() <= 1,
+            "matches contain row numbers only"
+        );
         assert_eq!(document.find("middle", 20), vec![1]);
         assert!(document.find("", 20).is_empty());
         assert!(document.find("missing", 20).is_empty());
@@ -1005,8 +1615,11 @@ mod tests {
 
     #[test]
     fn search_steps_forward_and_backward_through_the_matches() {
-        let mut document = Document::new();
-        document.push_text("alpha\nbeta\nalpha again\ngamma\nalpha last");
+        let mut document = Document::new().with_cache_limit(2);
+        document
+            .push_text("alpha\nbeta")
+            .push_markdown("alpha again")
+            .push_text("gamma\nalpha last");
         // Matches sit on rows 0, 2 and 4.
         assert_eq!(document.find_from("alpha", 0, 40), Some(0));
         assert_eq!(document.find_from("alpha", 1, 40), Some(2));
@@ -1028,6 +1641,45 @@ mod tests {
 
         assert_eq!(document.find_from("missing", 0, 40), None);
         assert_eq!(document.find_before("missing", 0, 40), None);
+        assert_eq!(document.find_from("alpha", usize::MAX, 40), Some(0));
+        assert_eq!(document.find_before("alpha", usize::MAX, 40), Some(4));
+        assert!(document.cached_rows() <= 2);
+    }
+
+    // A row anchor stores its block identity and source position, while its
+    // revision lets source selection detect an intervening replacement.
+    #[test]
+    fn a_reading_anchor_follows_its_source_across_reflow_and_edits() {
+        let mut document = Document::new().with_cache_limit(0);
+        document.push_text("above");
+        assert!(document.push_with_key("reply", BlockKind::Markdown, "alpha beta gamma delta"));
+        assert!(!document.push_with_key("reply", BlockKind::Text, "duplicate"));
+        let anchor = document.anchor_at(3, 7).unwrap();
+        assert_eq!(document.index_of_block(anchor.block()), Some(1));
+        assert_eq!(document.block_key(1), Some(anchor.block()));
+        assert_eq!(document.block_revision(1), Some(anchor.revision()));
+        assert!(document.replace(0, "a\nb\nc"));
+        assert!(document.append(1, " end"));
+        assert_ne!(document.block_revision(1), Some(anchor.revision()));
+        assert_eq!(
+            document.block_source_revision(1),
+            Some(anchor.source_revision())
+        );
+        // The source word "gamma" was in the third visual row of the reply.
+        // At the new width it starts the second visual row, after three rows
+        // of the changed prefix.
+        assert_eq!(document.resolve_anchor(&anchor, 12), Some(4));
+        assert_eq!(document.row_text(4, 12).as_deref(), Some("gamma delta"));
+        assert!(document.replace(1, "changed"));
+        assert_ne!(
+            document.block_source_revision(1),
+            Some(anchor.source_revision())
+        );
+        assert_eq!(document.resolve_anchor(&anchor, 12), Some(3));
+        document.clear();
+        assert_eq!(document.resolve_anchor(&anchor, 12), None);
+        document.push_text("before").push_text("successor");
+        assert_eq!(document.resolve_anchor(&anchor, 12), Some(1));
     }
 
     // Streaming and replay have to agree: the same source arriving in pieces
@@ -1037,8 +1689,9 @@ mod tests {
     fn a_streamed_block_ends_up_the_same_as_the_whole_one() {
         let source = concat!(
             "# 流式文档\n\n",
-            "A paragraph with a [link](https://example.com) and 中文 text.\n\n",
+            "A paragraph with a [link][docs] and 中文 text.\n\n",
             "| column | value |\n| --- | --- |\n| a | 1 |\n\n",
+            "[docs]: https://example.com\n\n",
             "```rust\nfn open() {\n"
         );
         let mut whole = Document::new();
@@ -1067,11 +1720,39 @@ mod tests {
             whole.source_of(0..whole_rows.len(), 24)
         );
         assert_eq!(streamed.find("中文", 24), whole.find("中文", 24));
+        let expected = crate::markdown::render(source, 24, &MarkdownStyle::default());
+        assert_eq!(streamed.rows(24), expected.lines);
+        for (row, mapping) in expected.mappings.into_iter().enumerate() {
+            assert_eq!(streamed.row_mapping(row, 24), Some(mapping));
+        }
+        for link in expected.links {
+            assert_eq!(
+                streamed.link_at(link.row, link.columns.start, 24),
+                Some(link.url)
+            );
+        }
         assert!(
             whole
                 .rows(24)
                 .iter()
                 .any(|row| row.to_string().contains("中文"))
         );
+    }
+
+    // A delimiter supplied later can make the parser reinterpret a blank line
+    // as a table header. The table changes the layout and the source mapping.
+    #[test]
+    fn appending_a_markdown_table_delimiter_reflows_the_provisional_blank() {
+        let mut document = Document::new();
+        document.push_markdown("# Notes\n\n");
+        assert_eq!(window_rows(&mut document, 0, 3, 20), ["Notes", ""]);
+        let suffix = "| --- | --- |\n| a | b |";
+        assert!(document.append(0, suffix));
+        let source = format!("# Notes\n\n{suffix}");
+        let whole = crate::markdown::render(&source, 20, &MarkdownStyle::default());
+        assert_eq!(document.rows(20), whole.lines);
+        for (row, mapping) in whole.mappings.into_iter().enumerate() {
+            assert_eq!(document.row_mapping(row, 20), Some(mapping));
+        }
     }
 }
