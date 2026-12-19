@@ -797,6 +797,14 @@ mod tests {
         document.replace(2, "lose");
         assert!(selection.text(&mut document, width).is_empty());
         assert!(selection.spans(&mut document, width).is_empty());
+
+        // A list's synthesized marker belongs to its layout. Selecting a word
+        // inside the item must not pull the marker into the source range.
+        document.clear();
+        document.push_markdown("- before keep after");
+        let mut selection = Selection::from_document(&mut document, 0, 9, 40).unwrap();
+        assert!(selection.extend_in_document(&mut document, 0, 13, 40));
+        assert_eq!(selection.text(&mut document, 10), "keep");
     }
 
     #[test]
