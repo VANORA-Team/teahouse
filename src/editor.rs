@@ -1,4 +1,16 @@
-//! A multiline text editor for [`crate::Widget::component`].
+//! A multiline editor with reusable text, navigation, and layout.
+//!
+//! [`Editor`] includes default bindings and painting for a [`crate::Panel`]. An
+//! application with its own view can drive [`EditorBuffer`] and [`EditorView`]
+//! directly. Use [`EditorLayout`] when the application owns the draft and caret.
+
+mod buffer;
+mod layout;
+mod view;
+
+pub use buffer::EditorBuffer;
+pub use layout::{EditorLayout, FullWidthCaret};
+pub use view::{EditorMotion, EditorView, EditorViewport};
 
 use std::ops::Range;
 
@@ -8,7 +20,9 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Rect};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{Component, ComponentContext, Dispatch, PanelEvent, text::grapheme_width};
+use crate::{Component, ComponentContext, Dispatch, PanelEvent};
+
+use self::{buffer::normalize, layout::display};
 
 /// A soft-wrapping editor. Mount with `Widget::component("draft", Editor::new(""))`.
 ///
@@ -22,448 +36,133 @@ use crate::{Component, ComponentContext, Dispatch, PanelEvent, text::grapheme_wi
 /// press Ctrl+A to select all. Ctrl+Backspace and Ctrl+Delete remove a word.
 /// Scrolling the wheel leaves the caret in place until the next edit or movement.
 pub struct Editor {
-    text: String,
-    caret: Caret,
-    preferred_column: Option<usize>,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
-    rows: Vec<Range<usize>>,
-    width: usize,
-    top: usize,
-    follow: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Caret {
-    anchor: usize,
-    position: usize,
-}
-
-impl Caret {
-    fn at(position: usize) -> Self {
-        Self {
-            anchor: position,
-            position,
-        }
-    }
-
-    fn range(self) -> Range<usize> {
-        self.anchor.min(self.position)..self.anchor.max(self.position)
-    }
-}
-
-// Store only the changed bytes. Their boundaries may lie inside a grapheme after
-// an edit, for example when a combining mark joins the previous character.
-struct Edit {
-    start: usize,
-    removed: String,
-    inserted: String,
-    before: Caret,
-    after: Caret,
-}
-
-fn normalize(mut text: String) -> String {
-    if text.contains('\r') {
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
-    }
-    text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
-    text
-}
-
-// A word is a run of graphemes whose first character is alphanumeric or an
-// underscore. The first character decides so a grapheme that joins a base with
-// combining marks stays one word character instead of splitting the cluster.
-fn word_grapheme(grapheme: &str) -> bool {
-    grapheme
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-}
-
-// A narrow viewport still needs a visible, addressable cell for each cluster.
-fn display(grapheme: &str, width: usize) -> (&str, usize) {
-    let cells = grapheme_width(grapheme);
-    if grapheme == "\t" {
-        let spaces = cells.min(width);
-        (&"   "[..spaces], spaces)
-    } else if cells == 0 || cells > width {
-        ("�", 1)
-    } else {
-        (grapheme, cells)
-    }
+    buffer: EditorBuffer,
+    view: EditorView,
 }
 
 impl Editor {
     /// Start with the caret at the end. Initial text and paste normalize CRLF
     /// and CR to LF and discard control characters other than LF and tab.
     pub fn new(text: impl Into<String>) -> Self {
-        let text = normalize(text.into());
-        Self {
-            caret: Caret::at(text.len()),
-            text,
-            preferred_column: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            rows: Vec::new(),
-            width: 0,
-            top: 0,
-            follow: true,
-        }
+        let buffer = EditorBuffer::new(text);
+        let view = EditorView::new(buffer.text().len());
+        Self { buffer, view }
     }
 
     /// The complete draft, without soft line breaks.
     pub fn text(&self) -> &str {
-        &self.text
+        self.buffer.text()
     }
 
     /// The selected UTF-8 byte range in [`Self::text`], in document order.
     pub fn selection(&self) -> Option<Range<usize>> {
-        let range = self.caret.range();
-        (!range.is_empty()).then_some(range)
+        self.view.selection(&self.buffer)
     }
 
     /// The caret's UTF-8 byte offset in [`Self::text`].
     pub fn caret(&self) -> usize {
-        self.caret.position
+        self.view.caret(&self.buffer)
     }
-
-    // The operations below let a view that paints its own rows keep the buffer,
-    // the selection and the undo history this editor owns. Moves update the
-    // caret and selection; edits return whether the text changed, which is when
-    // the host reports a change.
 
     /// Move the caret to `position`, clamped to a grapheme boundary. `extend`
     /// keeps the anchor, so the move grows or shrinks the selection.
     pub fn set_caret(&mut self, position: usize, extend: bool) {
-        let position = position.min(self.text.len());
-        let mut boundary = 0;
-        for (index, grapheme) in self.text.grapheme_indices(true) {
-            if index > position {
-                break;
-            }
-            boundary = if index + grapheme.len() <= position {
-                index + grapheme.len()
-            } else {
-                index
-            };
-        }
-        self.move_to(boundary, extend);
+        self.view.set_caret(&self.buffer, position, extend);
     }
 
     /// Move the caret to the start of the previous word. Without `extend` a
     /// selection collapses to its start instead of moving past it.
     pub fn move_word_left(&mut self, extend: bool) {
-        let position = if extend {
-            self.word_start()
-        } else {
-            self.selection()
-                .map_or_else(|| self.word_start(), |range| range.start)
-        };
-        self.move_to(position, extend);
+        self.view
+            .move_caret(&self.buffer, EditorMotion::WordLeft, extend);
     }
 
     /// Move the caret to the end of the next word. Without `extend` a selection
     /// collapses to its end instead of moving past it.
     pub fn move_word_right(&mut self, extend: bool) {
-        let position = if extend {
-            self.word_end()
-        } else {
-            self.selection()
-                .map_or_else(|| self.word_end(), |range| range.end)
-        };
-        self.move_to(position, extend);
+        self.view
+            .move_caret(&self.buffer, EditorMotion::WordRight, extend);
     }
 
     /// Insert `text` at the caret, replacing the selection.
     pub fn insert(&mut self, text: &str) -> bool {
-        let range = self.caret.range();
-        self.replace(range, &normalize(text.to_owned()))
+        self.view.insert(&mut self.buffer, text)
     }
 
     /// Delete the grapheme or the selection before the caret.
     pub fn delete_backward(&mut self) -> bool {
-        let range = self
-            .selection()
-            .unwrap_or_else(|| self.adjacent(false)..self.caret.position);
-        self.replace(range, "")
+        self.view.delete_backward(&mut self.buffer)
     }
 
     /// Delete the grapheme or the selection after the caret.
     pub fn delete_forward(&mut self) -> bool {
-        let range = self
-            .selection()
-            .unwrap_or_else(|| self.caret.position..self.adjacent(true));
-        self.replace(range, "")
+        self.view.delete_forward(&mut self.buffer)
     }
 
-    // The word deletions take the same replace path as the grapheme deletions,
-    // so a selection is replaced and the whole deletion is one undoable edit.
     /// Delete to the start of the previous word, or replace the selection.
     /// Reports whether the text changed.
     pub fn delete_word_backward(&mut self) -> bool {
-        let range = self
-            .selection()
-            .unwrap_or_else(|| self.word_start()..self.caret.position);
-        self.replace(range, "")
+        self.view.delete_word_backward(&mut self.buffer)
     }
 
     /// Delete to the end of the next word, or replace the selection. Reports
     /// whether the text changed.
     pub fn delete_word_forward(&mut self) -> bool {
-        let range = self
-            .selection()
-            .unwrap_or_else(|| self.caret.position..self.word_end());
-        self.replace(range, "")
+        self.view.delete_word_forward(&mut self.buffer)
     }
 
     /// Whether an edit is waiting to be undone.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.buffer.can_undo()
     }
 
     /// Whether an undone edit is waiting to be redone.
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.buffer.can_redo()
     }
 
     /// Undo the last edit, reporting whether anything was undone.
     pub fn undo(&mut self) -> bool {
-        self.history(false)
+        self.view.undo(&mut self.buffer)
     }
 
     /// Redo the last undone edit, reporting whether anything was redone.
     pub fn redo(&mut self) -> bool {
-        self.history(true)
+        self.view.redo(&mut self.buffer)
     }
 
     /// Select the whole draft with the caret at its end.
     pub fn select_all(&mut self) {
-        self.caret.anchor = 0;
-        self.move_to(self.text.len(), true);
-    }
-
-    fn move_to(&mut self, position: usize, extend: bool) {
-        if !extend {
-            self.caret.anchor = position;
-        }
-        self.caret.position = position;
-        self.preferred_column = None;
-        self.follow = true;
-    }
-
-    fn replace(&mut self, range: Range<usize>, inserted: &str) -> bool {
-        let end = range.start + inserted.len();
-        if &self.text[range.clone()] == inserted {
-            self.move_to(end, false);
-            return false;
-        }
-        let before = self.caret;
-        let removed = self.text[range.clone()].to_owned();
-        self.text.replace_range(range.clone(), inserted);
-        // Joining lines or inserting a joiner can merge clusters across the
-        // splice. Advance to the first whole-grapheme boundary at or after it.
-        let position = if end == self.text.len() {
-            end
-        } else {
-            self.text
-                .grapheme_indices(true)
-                .find(|(i, _)| *i >= end)
-                .map_or(self.text.len(), |(i, _)| i)
-        };
-        self.move_to(position, false);
-        self.undo.push(Edit {
-            start: range.start,
-            removed,
-            inserted: inserted.into(),
-            before,
-            after: self.caret,
-        });
-        self.redo.clear();
-        true
-    }
-
-    fn history(&mut self, redo: bool) -> bool {
-        let (from, to) = if redo {
-            (&mut self.redo, &mut self.undo)
-        } else {
-            (&mut self.undo, &mut self.redo)
-        };
-        let Some(edit) = from.pop() else { return false };
-        let (old, new, caret) = if redo {
-            (&edit.removed, &edit.inserted, edit.after)
-        } else {
-            (&edit.inserted, &edit.removed, edit.before)
-        };
-        self.text
-            .replace_range(edit.start..edit.start + old.len(), new);
-        self.caret = caret;
-        self.preferred_column = None;
-        self.follow = true;
-        to.push(edit);
-        true
-    }
-
-    fn adjacent(&self, forward: bool) -> usize {
-        let at = self.caret.position;
-        if forward {
-            at + self.text[at..].graphemes(true).next().map_or(0, str::len)
-        } else {
-            self.text[..at]
-                .grapheme_indices(true)
-                .next_back()
-                .map_or(0, |(i, _)| i)
-        }
-    }
-
-    // A word boundary on either side of the caret: separators are skipped first,
-    // then the run of word graphemes, so no step ever stops inside a word or a
-    // cluster. The caret stays put when no word remains in that direction.
-    fn word_start(&self) -> usize {
-        let at = self.caret.position;
-        let mut start = at;
-        let mut in_word = false;
-        for (index, grapheme) in self.text[..at].grapheme_indices(true).rev() {
-            if word_grapheme(grapheme) {
-                in_word = true;
-                start = index;
-            } else if in_word {
-                break;
-            }
-        }
-        start
-    }
-
-    fn word_end(&self) -> usize {
-        let at = self.caret.position;
-        let mut end = at;
-        let mut in_word = false;
-        for (index, grapheme) in self.text[at..].grapheme_indices(true) {
-            if word_grapheme(grapheme) {
-                in_word = true;
-                end = at + index + grapheme.len();
-            } else if in_word {
-                break;
-            }
-        }
-        end
-    }
-
-    // Painting, hit testing and vertical movement share the same visual rows.
-    // A soft break belongs to the following row, a newline to the preceding one.
-    fn layout(&mut self, area: Rect) -> usize {
-        let width = usize::from(area.width.max(1));
-        if self.rows.is_empty() || self.width != width {
-            self.width = width;
-            self.rows.clear();
-            let mut start = 0;
-            let mut column = 0;
-            for (index, g) in self.text.grapheme_indices(true) {
-                if g == "\n" {
-                    self.rows.push(start..index);
-                    start = index + 1;
-                    column = 0;
-                    continue;
-                }
-                let cells = display(g, width).1;
-                if column + cells > width {
-                    self.rows.push(start..index);
-                    start = index;
-                    column = 0;
-                }
-                column += cells;
-            }
-            self.rows.push(start..self.text.len());
-        }
-        let row = self
-            .rows
-            .partition_point(|r| r.start <= self.caret.position)
-            - 1;
-        let height = usize::from(area.height.max(1));
-        self.top = self.top.min(self.rows.len().saturating_sub(height));
-        if self.follow {
-            self.top = self.top.clamp((row + 1).saturating_sub(height), row);
-        }
-        row
-    }
-
-    fn column(&self, row: usize) -> usize {
-        self.text[self.rows[row].start..self.caret.position]
-            .graphemes(true)
-            .map(|g| display(g, self.width).1)
-            .sum()
-    }
-
-    fn hit(&self, row: usize, column: usize) -> usize {
-        let Some(range) = self.rows.get(row) else {
-            return self.text.len();
-        };
-        let mut x = 0;
-        let mut last = range.start;
-        for (index, g) in self.text[range.clone()].grapheme_indices(true) {
-            last = range.start + index;
-            x += display(g, self.width).1;
-            if column < x {
-                return last;
-            }
-        }
-        if self
-            .rows
-            .get(row + 1)
-            .is_some_and(|next| next.start == range.end)
-        {
-            last
-        } else {
-            range.end
-        }
+        self.view.select_all(&self.buffer);
     }
 
     fn navigate(&mut self, code: KeyCode, modifiers: KeyModifiers, area: Rect) -> bool {
         let extend = modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-        let at = self.caret.position;
-        let position = match code {
-            KeyCode::Home if ctrl => 0,
-            KeyCode::End if ctrl => self.text.len(),
-            // Guarded Ctrl arms must precede the plain Ctrl fallback below.
-            KeyCode::Left | KeyCode::Right if ctrl => {
-                if code == KeyCode::Right {
-                    self.move_word_right(extend);
-                } else {
-                    self.move_word_left(extend);
-                }
-                return true;
-            }
-            _ if ctrl => return false,
-            KeyCode::Home => self.text[..at].rfind('\n').map_or(0, |i| i + 1),
-            KeyCode::End => self.text[at..]
-                .find('\n')
-                .map_or(self.text.len(), |i| at + i),
-            KeyCode::Left | KeyCode::Right => {
-                let forward = code == KeyCode::Right;
-                if !extend && let Some(range) = self.selection() {
-                    if forward { range.end } else { range.start }
-                } else {
-                    self.adjacent(forward)
-                }
-            }
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
-                let row = self.layout(area);
-                let column = self.preferred_column.unwrap_or_else(|| self.column(row));
-                let page = usize::from(area.height.max(1));
-                let target = match code {
-                    KeyCode::Up => row.saturating_sub(1),
-                    KeyCode::Down => row + 1,
-                    KeyCode::PageUp => row.saturating_sub(page),
-                    _ => row + page,
-                }
-                .min(self.rows.len() - 1);
-                self.move_to(self.hit(target, column), extend);
-                self.preferred_column = Some(column);
+        let motion = match (ctrl, code) {
+            (true, KeyCode::Home) => EditorMotion::DocumentStart,
+            (true, KeyCode::End) => EditorMotion::DocumentEnd,
+            (true, KeyCode::Left) => EditorMotion::WordLeft,
+            (true, KeyCode::Right) => EditorMotion::WordRight,
+            (false, KeyCode::Home) => EditorMotion::LineStart,
+            (false, KeyCode::End) => EditorMotion::LineEnd,
+            (false, KeyCode::Left) => EditorMotion::Left,
+            (false, KeyCode::Right) => EditorMotion::Right,
+            (false, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) => {
+                let page = isize::try_from(area.height.max(1)).expect("terminal height fits isize");
+                let distance = match code {
+                    KeyCode::Up => -1,
+                    KeyCode::Down => 1,
+                    KeyCode::PageUp => -page,
+                    _ => page,
+                };
+                self.view
+                    .move_rows(&mut self.buffer, distance, dimensions(area), extend);
                 return true;
             }
             _ => return false,
         };
-        self.move_to(position, extend);
+        self.view.move_caret(&self.buffer, motion, extend);
         true
     }
 
@@ -471,30 +170,37 @@ impl Editor {
         if !area.contains((mouse.column, mouse.row).into()) {
             return Dispatch::Ignored;
         }
-        self.layout(area);
+        let size = dimensions(area);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
                 let extend = mouse.modifiers.contains(KeyModifiers::SHIFT)
                     || mouse.kind == MouseEventKind::Drag(MouseButton::Left);
-                let row = self.top + usize::from(mouse.row - area.y);
-                self.move_to(self.hit(row, usize::from(mouse.column - area.x)), extend);
+                self.view.place_caret(
+                    &mut self.buffer,
+                    usize::from(mouse.row - area.y),
+                    usize::from(mouse.column - area.x),
+                    size,
+                    extend,
+                );
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let limit = self.rows.len().saturating_sub(usize::from(area.height));
-                if limit == 0 {
+                let distance = if mouse.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if !self.view.scroll_rows(&mut self.buffer, distance, size) {
                     return Dispatch::Ignored;
                 }
-                self.follow = false;
-                self.top = if mouse.kind == MouseEventKind::ScrollUp {
-                    self.top.saturating_sub(3)
-                } else {
-                    (self.top + 3).min(limit)
-                };
             }
             _ => return Dispatch::Ignored,
         }
         Dispatch::Handled
     }
+}
+
+fn dimensions(area: Rect) -> (usize, usize) {
+    (usize::from(area.width), usize::from(area.height))
 }
 
 impl Component for Editor {
@@ -504,7 +210,7 @@ impl Component for Editor {
             _ if !cx.focused => return Dispatch::Ignored,
             Event::Paste(text) => {
                 let text = normalize(text.clone());
-                !text.is_empty() && self.replace(self.caret.range(), &text)
+                !text.is_empty() && self.view.insert_normalized(&mut self.buffer, &text)
             }
             Event::Key(KeyEvent {
                 code,
@@ -520,31 +226,27 @@ impl Component for Editor {
                     KeyCode::Enter if ctrl && !shift => {
                         return Dispatch::Event(PanelEvent::Submitted {
                             id: cx.id.to_owned(),
-                            value: self.text.clone(),
+                            value: self.text().to_owned(),
                         });
                     }
                     KeyCode::Char('a' | 'A') if ctrl && !shift => {
-                        self.caret.anchor = 0;
-                        self.move_to(self.text.len(), true);
+                        self.select_all();
                         false
                     }
-                    KeyCode::Char('z' | 'Z') if ctrl => self.history(shift),
-                    KeyCode::Char('y' | 'Y') if ctrl && !shift => self.history(true),
-                    KeyCode::Enter if !ctrl => self.replace(self.caret.range(), "\n"),
-                    KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
-                        self.replace(self.caret.range(), ch.encode_utf8(&mut [0; 4]))
+                    KeyCode::Char('z' | 'Z') if ctrl => {
+                        if shift {
+                            self.redo()
+                        } else {
+                            self.undo()
+                        }
                     }
-                    KeyCode::Backspace | KeyCode::Delete if !ctrl && !shift => {
-                        let range = self.selection().unwrap_or_else(|| {
-                            let at = self.caret.position;
-                            if *code == KeyCode::Delete {
-                                at..self.adjacent(true)
-                            } else {
-                                self.adjacent(false)..at
-                            }
-                        });
-                        self.replace(range, "")
-                    }
+                    KeyCode::Char('y' | 'Y') if ctrl && !shift => self.redo(),
+                    KeyCode::Enter if !ctrl => self.view.insert_normalized(&mut self.buffer, "\n"),
+                    KeyCode::Char(ch) if !ctrl && !ch.is_control() => self
+                        .view
+                        .insert_normalized(&mut self.buffer, ch.encode_utf8(&mut [0; 4])),
+                    KeyCode::Backspace if !ctrl && !shift => self.delete_backward(),
+                    KeyCode::Delete if !ctrl && !shift => self.delete_forward(),
                     KeyCode::Backspace if ctrl => self.delete_word_backward(),
                     KeyCode::Delete if ctrl => self.delete_word_forward(),
                     _ if self.navigate(*code, *modifiers, cx.area) => false,
@@ -556,10 +258,9 @@ impl Component for Editor {
         if !changed {
             return Dispatch::Handled;
         }
-        self.rows.clear();
         Dispatch::Event(PanelEvent::Changed {
             id: cx.id.to_owned(),
-            value: self.text.clone(),
+            value: self.text().to_owned(),
         })
     }
 
@@ -568,32 +269,35 @@ impl Component for Editor {
         if area.is_empty() {
             return;
         }
-        let caret_row = self.layout(area);
-        let selection = self.caret.range();
+        let viewport = self.view.viewport(&mut self.buffer, dimensions(area));
+        let selection = viewport.selection.unwrap_or(0..0);
+        let width = usize::from(area.width);
         let buffer = frame.buffer_mut();
         buffer.set_style(area, cx.style);
-        for (y, range) in (area.y..area.bottom()).zip(&self.rows[self.top..]) {
+        for (y, range) in (area.y..area.bottom()).zip(viewport.rows) {
             let mut x = area.x;
-            for (index, g) in self.text[range.clone()].grapheme_indices(true) {
-                let (symbol, width) = display(g, self.width);
+            for (index, g) in viewport.text[range.clone()].grapheme_indices(true) {
+                let (symbol, cells) = display(g, width);
                 let style = if selection.contains(&(range.start + index)) {
                     cx.style.patch(cx.highlight)
                 } else {
                     cx.style
                 };
-                buffer.set_stringn(x, y, symbol, width, style);
-                x += width as u16;
+                buffer.set_stringn(x, y, symbol, cells, style);
+                x += cells as u16;
             }
             if x < area.right()
                 && selection.contains(&range.end)
-                && self.text[range.end..].starts_with('\n')
+                && viewport.text[range.end..].starts_with('\n')
             {
                 buffer[(x, y)].set_style(cx.highlight);
             }
         }
-        if cx.focused && (self.top..self.top + usize::from(area.height)).contains(&caret_row) {
-            let x = self.column(caret_row).min(self.width - 1) as u16;
-            frame.set_cursor_position((area.x + x, area.y + (caret_row - self.top) as u16));
+        if cx.focused
+            && let Some((row, column)) = viewport.caret
+        {
+            let x = column.min(width - 1) as u16;
+            frame.set_cursor_position((area.x + x, area.y + row as u16));
         }
     }
 }
@@ -729,41 +433,113 @@ mod tests {
         );
     }
 
-    // A view that paints its own rows keeps the buffer this editor owns.
     #[test]
-    fn a_custom_view_drives_the_edits_and_undo_history() {
-        let mut editor = Editor::new("abc");
-        assert!(editor.insert("界def"));
-        assert_eq!(editor.text(), "abc界def");
-        assert_eq!(editor.caret(), 9);
+    fn host_edits_reflow_a_rendered_editor_at_the_same_width() {
+        let mut editor = Editor::new("abcd");
+        let cx = context();
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        terminal.draw(|frame| editor.render(frame, &cx)).unwrap();
 
-        // Undo restores the text and the caret the edit started from.
-        assert!(editor.undo());
-        assert_eq!(editor.text(), "abc");
-        assert_eq!(editor.caret(), 3);
+        type Mutation = fn(&mut Editor) -> bool;
+        let edits: [(&str, Mutation, &str); 4] = [
+            ("insert", |editor| editor.insert("界"), "界"),
+            ("delete", Editor::delete_backward, " "),
+            ("undo", Editor::undo, "界"),
+            ("redo", Editor::redo, " "),
+        ];
+        for (name, edit, expected) in edits {
+            assert!(edit(&mut editor));
+            terminal.draw(|frame| editor.render(frame, &cx)).unwrap();
+            assert_eq!(
+                terminal.backend().buffer()[(cx.area.x, cx.area.y + 1)].symbol(),
+                expected,
+                "wrapped row after {name}"
+            );
+        }
+    }
 
-        assert!(editor.redo());
-        assert_eq!(editor.text(), "abc界def");
+    #[test]
+    fn custom_views_share_history_and_keep_independent_carets_and_viewports() {
+        let mut buffer = EditorBuffer::new("abc");
+        let mut draft = EditorView::new(3);
+        let mut preview = EditorView::new(0);
+        assert!(draft.insert(&mut buffer, "界def"));
+        assert_eq!(buffer.text(), "abc界def");
+        assert_eq!(draft.caret(&buffer), 9);
 
-        // The caret lands on a grapheme boundary, never inside a wide character.
-        editor.set_caret(4, false);
-        assert_eq!(editor.caret(), 3);
-        assert_eq!(editor.selection(), None);
-        // The end of the draft is a boundary, not the start of its last grapheme.
-        editor.set_caret(usize::MAX, false);
-        assert_eq!(editor.caret(), editor.text().len());
-        editor.set_caret(3, false);
+        let viewport = preview.viewport(&mut buffer, (5, 1));
+        assert_eq!(&viewport.text[viewport.rows[0].clone()], "abc界");
+        assert_eq!(viewport.caret, Some((0, 0)));
+        let viewport = draft.viewport(&mut buffer, (6, 1));
+        assert_eq!(viewport.first_row, 1);
+        assert_eq!(&viewport.text[viewport.rows[0].clone()], "ef");
+        assert_eq!(viewport.caret, Some((0, 2)));
 
-        assert!(editor.delete_forward());
-        assert_eq!(editor.text(), "abcdef");
-        assert!(editor.delete_backward());
-        assert_eq!(editor.text(), "abdef");
+        // Undo from either view restores the selection of the original edit.
+        assert!(preview.undo(&mut buffer));
+        assert_eq!(buffer.text(), "abc");
+        assert_eq!(preview.caret(&buffer), 3);
+        assert!(draft.redo(&mut buffer));
+        assert_eq!(draft.caret(&buffer), 9);
+        assert_eq!(preview.caret(&buffer), 3);
 
-        editor.select_all();
-        assert_eq!(editor.selection(), Some(0..5));
-        assert!(editor.insert("x"));
-        assert_eq!(editor.text(), "x");
-        assert_eq!(editor.selection(), None);
+        // A custom caller can extend the selection by whole graphemes, even
+        // when starting by setting the caret inside a wide character's bytes.
+        draft.set_caret(&buffer, 4, false);
+        draft.move_caret(&buffer, EditorMotion::Right, true);
+        assert_eq!(&buffer.text()[draft.selection(&buffer).unwrap()], "界");
+        assert!(draft.delete_forward(&mut buffer));
+        assert_eq!(buffer.text(), "abcdef");
+        assert!(draft.delete_backward(&mut buffer));
+        assert_eq!(buffer.text(), "abdef");
+
+        draft.set_caret(&buffer, usize::MAX, false);
+        assert_eq!(draft.caret(&buffer), buffer.text().len());
+        draft.select_all(&buffer);
+        assert_eq!(draft.selection(&buffer), Some(0..5));
+        assert!(draft.insert(&mut buffer, "x"));
+        assert_eq!(buffer.text(), "x");
+        assert_eq!(draft.selection(&buffer), None);
+        assert_eq!(preview.caret(&buffer), 1);
+    }
+
+    #[test]
+    fn a_host_owned_caret_can_wrap_to_the_next_row_at_full_width() {
+        for (text, width, lines, positions) in [
+            (
+                "\u{301}\t界a\n👩‍💻x界界",
+                4,
+                &["\u{301}\t界a", "👩‍💻x", "界界", ""][..],
+                &[
+                    (0, 0),
+                    (0, 0),
+                    (0, 1),
+                    (0, 3),
+                    (1, 0),
+                    (1, 0),
+                    (1, 2),
+                    (2, 0),
+                    (2, 2),
+                    (3, 0),
+                ][..],
+            ),
+            ("界", 1, &["界", ""][..], &[(0, 0), (1, 0)][..]),
+        ] {
+            let layout =
+                EditorLayout::with_grapheme_width(text, width, FullWidthCaret::NextRow, |g| {
+                    if g == "\t" {
+                        1
+                    } else {
+                        crate::text::grapheme_width(g)
+                    }
+                });
+            assert_eq!(layout.lines().collect::<Vec<_>>(), lines);
+            assert_eq!(
+                layout.caret_position(usize::MAX),
+                *positions.last().unwrap()
+            );
+            assert_eq!(layout.into_cursor_positions(), positions);
+        }
     }
 
     #[test]
