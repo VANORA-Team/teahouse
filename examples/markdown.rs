@@ -174,6 +174,11 @@ fn document_style() -> MarkdownStyle {
             .fg(Color::Blue)
             .add_modifier(Modifier::ITALIC),
         marker: Style::default().fg(Color::Magenta),
+        quote_marker: Style::default().fg(Color::Blue),
+        table_border: Style::default().fg(Color::DarkGray),
+        table_header: Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
     }
 }
 

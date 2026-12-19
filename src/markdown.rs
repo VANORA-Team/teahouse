@@ -40,6 +40,13 @@ pub struct MarkdownStyle {
     pub quote: Style,
     /// Bullets, numbers, quote bars and fence markers.
     pub marker: Style,
+    /// A quote's bar, which a host usually colors apart from list markers.
+    pub quote_marker: Style,
+    /// A table's edges and rules.
+    pub table_border: Style,
+    /// A table's header row, which a host usually makes bold text rather than
+    /// a heading.
+    pub table_header: Style,
 }
 
 impl Default for MarkdownStyle {
@@ -53,6 +60,9 @@ impl Default for MarkdownStyle {
             code: Style::default().add_modifier(Modifier::DIM),
             quote: Style::default().add_modifier(Modifier::DIM),
             marker: Style::default().add_modifier(Modifier::DIM),
+            quote_marker: Style::default().add_modifier(Modifier::DIM),
+            table_border: Style::default().add_modifier(Modifier::DIM),
+            table_header: Style::default().add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -121,6 +131,21 @@ pub struct MarkdownOptions {
     pub hyperlinks: bool,
     /// How a table draws its edges and rules.
     pub table: TableStyle,
+    /// Whether a paragraph wraps at the width it is given. A host that wraps
+    /// the rows again, such as a transcript with its own wrapper, turns this
+    /// off and receives one row per source line.
+    pub wrap: bool,
+    /// Whether a heading keeps the `#` markers the author wrote.
+    pub heading_markers: bool,
+    /// Whether a quote repeats its bar on the rows an item wraps into.
+    pub quote_rail: bool,
+    /// Whether a quote wraps at the width even when `wrap` is off. A transcript
+    /// leaves paragraphs as logical rows for its own wrapper but expects a
+    /// quote to break under its bar.
+    pub quote_wrap: bool,
+    /// Whether a list item wraps at the width even when `wrap` is off, with the
+    /// rows it continues on indented under its marker.
+    pub list_wrap: bool,
 }
 
 /// How a rendered table separates its cells.
@@ -140,6 +165,11 @@ impl Default for MarkdownOptions {
             bullet: '•',
             hyperlinks: false,
             table: TableStyle::Separators,
+            wrap: true,
+            heading_markers: false,
+            quote_rail: false,
+            quote_wrap: false,
+            list_wrap: true,
         }
     }
 }
@@ -413,37 +443,37 @@ pub fn render_stateful(
 
     // Find the first cut and the fence the segment ends inside of. The fence
     // this call continues is the one the state carried in, not the one it
-    // leaves behind.
+    // leaves behind. The scan runs even without a cut, because the fence a
+    // finished segment ends inside of is what the host closes at the end.
     let carried = state.fence.clone();
     let mut fence = carried.clone();
     let mut cut = lines.len();
-    if stop_at_cut {
-        for (index, line) in lines.iter().enumerate() {
-            match &fence {
-                Some(open) => {
-                    if is_stream_closing(line, open) {
-                        fence = None;
-                    } else {
-                        cut = index + 1;
-                        break;
-                    }
+    for (index, line) in lines.iter().enumerate() {
+        match &fence {
+            Some(open) => {
+                if is_stream_closing(line, open) {
+                    fence = None;
+                } else if stop_at_cut {
+                    cut = index + 1;
+                    break;
                 }
-                None => {
-                    if line.trim().is_empty() {
+            }
+            None => {
+                if line.trim().is_empty() {
+                    if stop_at_cut {
                         cut = index + 1;
                         break;
                     }
-                    if let Some(open) = opening_fence(line) {
-                        fence = Some(StreamFence {
-                            character: open.character,
-                            length: open.length,
-                            language: line
-                                .trim_start()
-                                .trim_start_matches(open.character)
-                                .trim()
-                                .to_owned(),
-                        });
-                    }
+                } else if let Some(open) = opening_fence(line) {
+                    fence = Some(StreamFence {
+                        character: open.character,
+                        length: open.length,
+                        language: line
+                            .trim_start()
+                            .trim_start_matches(open.character)
+                            .trim()
+                            .to_owned(),
+                    });
                 }
             }
         }
@@ -613,7 +643,13 @@ pub fn render_with_options(
                 block_end = code_start + code.len();
             }
             let lines: Vec<&str> = block.iter().map(|(_, code)| *code).collect();
-            match fences.render(&language, &lines, width) {
+            // Only a fence that closed can be replaced whole; one still
+            // streaming draws its rows through `open` and `code`, and the host
+            // closes it from the state when the stream ends.
+            let whole = closed
+                .then(|| fences.render(&language, &lines, width))
+                .flatten();
+            match whole {
                 Some(custom) => {
                     for line in custom {
                         rendered.push(line, range.start..block_end, false, true);
@@ -658,6 +694,11 @@ pub fn render_with_options(
             continue;
         }
         if let Some(content) = heading(line) {
+            let content = if context.options.heading_markers {
+                line
+            } else {
+                content
+            };
             rendered.block("", content, width, style.heading, &context, range);
             continue;
         }
@@ -676,7 +717,7 @@ pub fn render_with_options(
             continue;
         }
         if let Some(content) = line.trim_start().strip_prefix("> ") {
-            rendered.block("│ ", content, width, style.quote, &context, range);
+            rendered.quote(content, width, &context, range);
             continue;
         }
         rendered.block("", line, width, style.text, &context, range);
@@ -935,23 +976,28 @@ impl Rendered {
         source: Range<usize>,
     ) {
         let rule = |left: &str, joint: &str, right: &str| {
-            let mut spans = vec![Span::styled(left.to_owned(), context.style.marker)];
+            let mut spans = vec![Span::styled(left.to_owned(), context.style.table_border)];
             for (index, width) in widths.iter().enumerate() {
                 if index > 0 {
-                    spans.push(Span::styled(joint.to_owned(), context.style.marker));
+                    spans.push(Span::styled(joint.to_owned(), context.style.table_border));
                 }
-                spans.push(Span::styled("─".repeat(*width + 2), context.style.marker));
+                spans.push(Span::styled(
+                    "─".repeat(*width + 2),
+                    context.style.table_border,
+                ));
             }
-            spans.push(Span::styled(right.to_owned(), context.style.marker));
+            spans.push(Span::styled(right.to_owned(), context.style.table_border));
             Line::from(spans)
         };
         self.push(rule("┌", "┬", "┐"), source.clone(), false, false);
         for (index, (row, range)) in rows.iter().zip(&ranges).enumerate() {
-            let mut line = vec![Span::styled("│".to_owned(), context.style.marker)];
+            // Only the rules carry the border colour; the bars beside a data
+            // row stay the text's own style.
+            let mut line = vec![Span::raw("│")];
             let mut offset = 2;
             for (column, cell) in row.iter().enumerate() {
                 if column > 0 {
-                    line.push(Span::styled("│".to_owned(), context.style.marker));
+                    line.push(Span::raw("│"));
                     offset += 1;
                 }
                 line.push(Span::raw(" "));
@@ -964,7 +1010,7 @@ impl Rendered {
                 line.push(Span::raw(" "));
                 offset += widths[column] + 2;
             }
-            line.push(Span::styled("│".to_owned(), context.style.marker));
+            line.push(Span::raw("│"));
             self.push(Line::from(line), range.clone(), false, false);
             if index == 0 {
                 self.push(rule("├", "┼", "┤"), source.clone(), false, false);
@@ -988,7 +1034,7 @@ impl Rendered {
         rows.push(
             header
                 .iter()
-                .map(|cell| TableCell::new(cell, context.style.heading, context))
+                .map(|cell| TableCell::new(cell, context.style.table_header, context))
                 .collect::<Vec<_>>(),
         );
         for (_, cells) in &body {
@@ -1057,6 +1103,40 @@ impl Rendered {
         }
     }
 
+    /// Render a quote under its bar, which keeps its own style.
+    fn quote(&mut self, content: &str, width: usize, context: &Context<'_>, source: Range<usize>) {
+        let before = self.lines.len();
+        self.block(
+            "│ ",
+            content,
+            width,
+            context.style.quote,
+            context,
+            source.clone(),
+        );
+        // The bar carries its own colour; the space after it stays the text's,
+        // which is what the transcript's old renderer painted.
+        for (index, row) in self.lines[before..].iter_mut().enumerate() {
+            let mut split = Vec::with_capacity(row.spans.len() + 1);
+            for span in row.spans.drain(..) {
+                if span.content == "│ " {
+                    // The rows a quote continues on carry the quote's own
+                    // modifier into the bar; the first bar stays plain.
+                    let style = if index == 0 {
+                        context.style.quote_marker
+                    } else {
+                        context.style.quote_marker.patch(context.style.quote)
+                    };
+                    split.push(Span::styled("│".to_owned(), style));
+                    split.push(Span::raw(" "));
+                } else {
+                    split.push(span);
+                }
+            }
+            row.spans = split;
+        }
+    }
+
     /// Render one block under `prefix`, wrapping its text to the columns the
     /// prefix leaves and indenting the rows the item continues on.
     fn block(
@@ -1071,11 +1151,31 @@ impl Rendered {
         let indent = visible_width(prefix);
         let (spans, links) = inline(content, base, context);
         let tags = span_link_tags(&spans, &links);
-        let wrapped = wrap_tagged(
-            &Line::from(spans),
-            width.saturating_sub(indent).max(1),
-            &tags,
-        );
+        let marker = prefix.trim_start();
+        let is_list = marker.starts_with("- ")
+            || marker.starts_with("• ")
+            || marker
+                .split_once(". ")
+                .is_some_and(|(number, _)| number.parse::<u64>().is_ok());
+        let wraps = context.options.wrap
+            || (context.options.quote_wrap && prefix.starts_with('│'))
+            || (context.options.list_wrap && is_list);
+        let wrapped = if wraps {
+            wrap_tagged(
+                &Line::from(spans),
+                width.saturating_sub(indent).max(1),
+                &tags,
+            )
+        } else {
+            vec![(Line::from(spans), tags)]
+        };
+        // A quote keeps its bar on the rows a wrapped item continues on.
+        let repeat = context.options.quote_rail && prefix.starts_with('│');
+        let continuation = if repeat {
+            prefix.to_owned()
+        } else {
+            " ".repeat(indent)
+        };
         for (index, (mut row, row_tags)) in wrapped.into_iter().enumerate() {
             let painted = self.lines.len();
             // Record against the content row before adding its prefix. The
@@ -1086,8 +1186,11 @@ impl Rendered {
                     row.spans
                         .insert(0, Span::styled(prefix.to_owned(), context.style.marker));
                 }
-            } else if indent > 0 {
-                row.spans.insert(0, Span::raw(" ".repeat(indent)));
+            } else if !continuation.is_empty() {
+                // The rows a block continues on keep the block's own colour,
+                // which is what the transcript's old renderer painted.
+                row.spans
+                    .insert(0, Span::styled(continuation.clone(), base));
             }
             self.push(row, source.clone(), index > 0, false);
         }
@@ -1510,6 +1613,45 @@ mod tests {
                 }
             ]
         );
+    }
+
+    // The choices the transcript needs: logical rows it wraps itself, headings
+    // that keep their markers, and a quote that repeats its bar.
+    #[test]
+    fn a_host_can_keep_logical_rows_markers_and_the_quote_rail() {
+        let style = MarkdownStyle::default();
+        let source = "### Step 0\n\nA paragraph that is longer than the width it is given.\n\n> quoted text that wraps a little further than the line\n";
+        let options = MarkdownOptions {
+            wrap: false,
+            heading_markers: true,
+            quote_rail: true,
+            ..MarkdownOptions::default()
+        };
+        let rendered = render_with_options(source, 24, &style, &Plain, options);
+        let rows: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+        // The paragraph stays one logical row; the quote still breaks under
+        // its own marker because its text is longer than the width.
+        assert_eq!(rows[0], "### Step 0");
+        assert_eq!(rows[1], "");
+        assert_eq!(
+            rows[2],
+            "A paragraph that is longer than the width it is given."
+        );
+        assert_eq!(rows[3], "");
+        assert!(rows[4].starts_with("│ quoted text that wraps"));
+        assert!(
+            rows[5..].iter().all(|row| row.starts_with("│ ")),
+            "{rows:?}"
+        );
+
+        // Wrapping and stripped markers stay the default.
+        let default: Vec<String> = render(source, 24, &style)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(default[0], "Step 0");
+        assert!(!default[2].contains('\n') && default[2] != rows[2]);
     }
 
     #[test]
