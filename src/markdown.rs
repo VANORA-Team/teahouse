@@ -152,6 +152,28 @@ impl Default for MarkdownOptions {
 /// written.
 pub trait FenceRenderer {
     fn render(&self, language: &str, source: &[&str], width: usize) -> Option<Vec<Line<'static>>>;
+
+    /// A row drawn where a fence opens, before its code rows.
+    ///
+    /// The default draws nothing, which is the plain code block. A host that
+    /// frames its blocks returns the top border here and the bottom one from
+    /// [`FenceRenderer::close`].
+    fn open(&self, _language: &str) -> Option<Line<'static>> {
+        None
+    }
+
+    /// A row drawn where a fence closes.
+    fn close(&self) -> Option<Line<'static>> {
+        None
+    }
+
+    /// Replace one row of a fence that is still streaming.
+    ///
+    /// The default keeps the code as written. A host that highlights code, or
+    /// draws a rail beside it, returns its own row here.
+    fn code(&self, _language: &str, _line: &str) -> Option<Line<'static>> {
+        None
+    }
 }
 
 /// Keeps every fence as written.
@@ -526,10 +548,12 @@ pub fn render_with_options(
                 .to_owned();
             let mut block = Vec::new();
             let mut block_end = range.end;
+            let mut closed = false;
             while index < source.len() {
                 let (code_start, code) = source[index];
                 index += 1;
                 if is_closing_fence(code, fence) {
+                    closed = true;
                     break;
                 }
                 block.push((code_start, code));
@@ -543,14 +567,18 @@ pub fn render_with_options(
                     }
                 }
                 None => {
+                    if let Some(row) = fences.open(&language) {
+                        rendered.push(row, range.clone(), false, true);
+                    }
                     for (code_start, code) in block {
                         let range = code_start..code_start + code.len();
-                        rendered.push(
-                            Line::styled(code.to_owned(), style.code),
-                            range,
-                            false,
-                            true,
-                        );
+                        let row = fences
+                            .code(&language, code)
+                            .unwrap_or_else(|| Line::styled(code.to_owned(), style.code));
+                        rendered.push(row, range, false, true);
+                    }
+                    if closed && let Some(row) = fences.close() {
+                        rendered.push(row, range.start..block_end, false, true);
                     }
                 }
             }
@@ -1472,6 +1500,66 @@ mod tests {
         assert_eq!(
             rows("```\nlet x = 1; let y = 2;\n```", 8),
             ["let x = 1; let y = 2;"]
+        );
+    }
+
+    #[test]
+    fn a_fence_renderer_can_frame_the_code_it_keeps() {
+        struct Framed;
+
+        impl FenceRenderer for Framed {
+            fn render(&self, _: &str, _: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
+                None
+            }
+
+            fn open(&self, language: &str) -> Option<Line<'static>> {
+                Some(Line::raw(format!("╭─ {language}")))
+            }
+
+            fn close(&self) -> Option<Line<'static>> {
+                Some(Line::raw("╰─"))
+            }
+
+            fn code(&self, _: &str, line: &str) -> Option<Line<'static>> {
+                Some(Line::raw(format!("│ {line}")))
+            }
+        }
+
+        let style = MarkdownStyle::default();
+        let rendered = render_with_options(
+            "```rust\nlet x = 1;\n```\n",
+            40,
+            &style,
+            &Framed,
+            MarkdownOptions::default(),
+        );
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["╭─ rust", "│ let x = 1;", "╰─"]
+        );
+
+        // A fence that keeps streaming gets its top row but no bottom one yet.
+        let mut state = MarkdownState::default();
+        let streamed = render_stateful(
+            "```rust\nlet x = 1;\n",
+            40,
+            &style,
+            &Framed,
+            MarkdownOptions::default(),
+            &mut state,
+            true,
+        );
+        assert_eq!(
+            streamed
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["╭─ rust", "│ let x = 1;"]
         );
     }
 
