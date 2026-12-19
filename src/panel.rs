@@ -1461,6 +1461,7 @@ impl Painter<'_, '_> {
                         highlight,
                         focused: self.focus == Some(key),
                     },
+                    bounds.height,
                 );
             }
             Kind::Surface(name) => (self.surface)(name, rect, self.frame),

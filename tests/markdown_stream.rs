@@ -105,6 +105,51 @@ fn streamed_segments_paint_like_the_whole_document() {
 }
 
 #[test]
+fn an_appended_delimiter_can_give_a_blank_line_a_table_header() {
+    let style = MarkdownStyle::default();
+    let options = boxed();
+    let fences = Framed;
+    let source = "Intro\n\n| --- |\n| x |\n";
+    let whole = rows(&render_with_options(source, WIDTH, &style, &fences, options).lines);
+    assert_eq!(
+        whole,
+        ["Intro", "┌───┐", "│   │", "├───┤", "│ x │", "└───┘"]
+    );
+
+    for prefix in ["Intro\n\n", "Intro\n\n| --"] {
+        let mut checkpoint = MarkdownState::default();
+        let mut provisional = checkpoint.clone();
+        let first = render_stateful(
+            prefix,
+            WIDTH,
+            &style,
+            &fences,
+            options,
+            &mut provisional,
+            true,
+        );
+        let (mut committed, consumed) = if let Some(used) = first.used_lines {
+            checkpoint = provisional;
+            let consumed = prefix.split_inclusive('\n').take(used).map(str::len).sum();
+            (rows(&first.lines), consumed)
+        } else {
+            (Vec::new(), 0)
+        };
+        let rest = render_stateful(
+            &source[consumed..],
+            WIDTH,
+            &style,
+            &fences,
+            options,
+            &mut checkpoint,
+            false,
+        );
+        committed.extend(rows(&rest.lines));
+        assert_eq!(committed, whole, "after appending to {prefix:?}");
+    }
+}
+
+#[test]
 fn a_late_definition_marks_the_earlier_rows_stale() {
     let style = MarkdownStyle::default();
     let options = boxed();

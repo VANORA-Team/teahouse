@@ -117,9 +117,10 @@ enum View {
 ///
 /// The default component moves by item with the arrows and by screen rows with
 /// Page Up/Down. Home/End jump to either end, Enter submits the selected id,
-/// the wheel scrolls independently of selection, and a click selects the item
-/// on that row. Hosts can use the navigation methods and [`Self::visible_rows`]
-/// to provide their own input handling and drawing.
+/// and a click selects the item on that row. The wheel scrolls independently of
+/// selection and bubbles when the viewport cannot move. Hosts can use the
+/// navigation methods and [`Self::visible_rows`] for their own input handling
+/// and drawing.
 ///
 /// Selection and the viewport use item-relative indices and lines, so seeks
 /// never measure a prefix. With [`Self::with_index`], data updates also resolve
@@ -358,10 +359,11 @@ impl VirtualList {
         }
         self.set_width(width);
         self.trim_navigation_cache();
+        let anchor = self.scroll_anchor();
         let position = if self.is_following_bottom() {
-            self.bottom(usize::from(height))
+            self.window_at(anchor, usize::from(height)).0
         } else {
-            self.clamp_line(self.top.position)
+            self.clamp_line(anchor)
         };
         let position = self.offset(position, delta);
         self.set_top(position);
@@ -369,7 +371,8 @@ impl VirtualList {
     }
 
     /// Pins the viewport to the last row, including when data is appended.
-    /// Selection is unchanged. An explicit navigation or scroll unpins it.
+    /// Selection is unchanged. Navigation, explicit scrolling, or a wheel
+    /// gesture that moves the viewport unpins it.
     pub fn follow_bottom(&mut self) {
         self.view = View::Bottom;
     }
@@ -547,12 +550,44 @@ impl VirtualList {
         }
     }
 
-    fn bottom(&mut self, height: usize) -> Position {
-        let end = self.clamp_line(Position {
-            index: self.len - 1,
-            line: usize::MAX,
-        });
-        self.backward(end, height - 1, Position::default())
+    fn scroll_anchor(&self) -> Position {
+        if self.is_following_bottom() {
+            Position {
+                index: self.len - 1,
+                line: usize::MAX,
+            }
+        } else {
+            self.top.position
+        }
+    }
+
+    fn window_at(&mut self, top: Position, height: usize) -> (Position, Position) {
+        let top = self.clamp_line(top);
+        let last = self.forward(top, height - 1);
+        let top = if last.index == self.len - 1 {
+            self.backward(last, height - 1, Position::default())
+        } else {
+            top
+        };
+        (top, last)
+    }
+
+    fn wheel(&mut self, down: bool, height: usize) -> Dispatch {
+        let (top, last) = self.window_at(self.scroll_anchor(), height);
+        let rows = 3;
+        let next = if down {
+            // Move the trailing row first so the last screen stays filled.
+            let last = self.forward(last, rows);
+            self.backward(last, height - 1, Position::default())
+        } else {
+            self.backward(top, rows, Position::default())
+        };
+        if next == top {
+            return Dispatch::Ignored;
+        }
+        self.set_top(next);
+        self.view = View::Anchor;
+        Dispatch::Handled
     }
 
     fn layout(&mut self, height: usize) -> Position {
@@ -569,16 +604,9 @@ impl VirtualList {
                 });
                 self.backward(bottom, height - 1, self.top.position.min(selected))
             }
-            View::Anchor => self.top.position,
-            View::Bottom => self.bottom(height),
+            View::Anchor | View::Bottom => self.scroll_anchor(),
         };
-        let top = self.clamp_line(top);
-        let last = self.forward(top, height - 1);
-        let top = if last.index == self.len - 1 {
-            self.backward(last, height - 1, Position::default())
-        } else {
-            top
-        };
+        let (top, last) = self.window_at(top, height);
         self.set_top(top);
         self.items
             .retain(|&index, _| (top.index..=last.index).contains(&index));
@@ -654,15 +682,10 @@ impl Component for VirtualList {
             }
             Event::Mouse(mouse) if cx.area.contains((mouse.column, mouse.row).into()) => {
                 match mouse.kind {
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
-                            -3
-                        } else {
-                            3
-                        };
-                        self.scroll_rows(delta, cx.area.width, cx.area.height);
-                        Dispatch::Handled
-                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(
+                        mouse.kind == MouseEventKind::ScrollDown,
+                        usize::from(cx.area.height),
+                    ),
                     MouseEventKind::Down(MouseButton::Left) => {
                         if self.select_row(usize::from(mouse.row - cx.area.y)) {
                             self.selection_event(cx.id)
@@ -821,8 +844,8 @@ mod tests {
         assert_eq!(list(&mut panel).anchor(), Some((1, 0)));
     }
 
-    // The click lands on the continuation line of the first visible item,
-    // after paging by terminal rows and scrolling independently of selection.
+    // A wheel gesture can move the viewport before repainting. A click still
+    // targets the item whose continuation line is painted under the pointer.
     #[test]
     fn page_and_mouse_share_the_painted_rows() {
         let rows = VirtualList::new(4, |index, _| {
@@ -846,10 +869,15 @@ mod tests {
             panel.route(&mouse(MouseEventKind::ScrollDown, 1)),
             Dispatch::Handled
         );
-        assert_eq!(paint(&mut panel, 6, 4), "efgh");
         assert_eq!(list(&mut panel).selected(), Some(1));
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), 3);
         assert!(matches!(
-            panel.route(&mouse(MouseEventKind::Down(MouseButton::Left), 3)),
+            panel.route(&click),
+            Dispatch::Event(PanelEvent::Selected { index: 1, .. })
+        ));
+        assert_eq!(paint(&mut panel, 6, 4), "efgh");
+        assert!(matches!(
+            panel.route(&click),
             Dispatch::Event(PanelEvent::Selected { index: 2, .. })
         ));
         assert_eq!(
@@ -859,6 +887,65 @@ mod tests {
                 value: "item-2".into()
             })
         );
+    }
+
+    #[test]
+    fn a_wheel_that_cannot_move_the_rows_scrolls_the_parent() {
+        for (len, anchor, wheel, after_inner_scroll, marker) in [
+            (2, None, MouseEventKind::ScrollDown, None, 'X'),
+            (6, Some(0), MouseEventKind::ScrollUp, None, 'x'),
+            (6, Some(1), MouseEventKind::ScrollDown, Some("cdef"), 'X'),
+        ] {
+            let mut rows = VirtualList::new(len, row);
+            if let Some(index) = anchor {
+                rows.scroll_to(index, 0);
+            } else {
+                rows.follow_bottom();
+            }
+            let mut panel = Panel::new(Widget::scroll(
+                "page",
+                Widget::column(vec![
+                    Widget::text("w\nx\ny\nz"),
+                    Widget::component("rows", rows).length(4),
+                    Widget::text("W\nX\nY\nZ"),
+                ]),
+            ));
+            paint(&mut panel, 4, 4);
+            assert_eq!(panel.route(&key(KeyCode::PageDown)), Dispatch::Handled);
+            paint(&mut panel, 4, 4);
+
+            if let Some(expected) = after_inner_scroll {
+                // The list can use one row of this three-row wheel step.
+                assert_eq!(panel.route(&mouse(wheel, 1)), Dispatch::Handled);
+                assert_eq!(paint(&mut panel, 4, 4), expected);
+            }
+            assert_eq!(panel.route(&mouse(wheel, 1)), Dispatch::Handled);
+            let painted = paint(&mut panel, 4, 4);
+            assert!(
+                painted.contains(marker),
+                "{wheel:?} from {anchor:?} with {len} items should expose {marker}, painted {painted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wheel_unpins_the_list_only_when_it_moves_away_from_the_tail() {
+        let mut rows = VirtualList::new(3, row);
+        rows.follow_bottom();
+        let mut panel = Panel::new(Widget::component("rows", rows));
+        assert_eq!(paint(&mut panel, 4, 2), "bc");
+
+        let at_tail = panel.route(&mouse(MouseEventKind::ScrollDown, 1));
+        list(&mut panel).set_len(5);
+        assert_eq!(paint(&mut panel, 4, 2), "de");
+        assert_eq!(at_tail, Dispatch::Ignored);
+
+        assert_eq!(
+            panel.route(&mouse(MouseEventKind::ScrollUp, 1)),
+            Dispatch::Handled
+        );
+        list(&mut panel).set_len(6);
+        assert_eq!(paint(&mut panel, 4, 2), "ab");
     }
 
     #[test]

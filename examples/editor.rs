@@ -139,10 +139,11 @@ fn view_rows(editor: &Editor) -> Vec<Line<'static>> {
         offset = end + 1;
         let mut spans = vec![Span::styled(format!("{:>3} │ ", index + 1), gutter)];
         match selection
-            .clone()
-            .map(|range| (range.start.max(start) - start, range.end.min(end) - start))
+            .as_ref()
+            .map(|range| (range.start.max(start), range.end.min(end)))
         {
             Some((from, to)) if from < to => {
+                let (from, to) = (from - start, to - start);
                 spans.push(Span::raw(source[..from].to_owned()));
                 spans.push(Span::styled(source[from..to].to_owned(), highlight));
                 spans.push(Span::raw(source[to..].to_owned()));
@@ -181,4 +182,29 @@ fn caret_position(editor: &Editor) -> Option<(u16, u16)> {
         u16::try_from(row).ok()?,
         u16::try_from(GUTTER + column).ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teahouse::ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn highlighting_a_selection_keeps_the_other_draft_lines_visible() -> Result<()> {
+        let mut editor = Editor::new("first\nsecond");
+        editor.set_caret(0, false);
+        editor.set_caret(1, true);
+        let mut terminal = Terminal::new(TestBackend::new(20, 3))?;
+        terminal.draw(|frame| {
+            frame.render_widget(Paragraph::new(view_rows(&editor)), frame.area());
+        })?;
+        let buffer = terminal.backend().buffer();
+        let selected = &buffer[(GUTTER as u16, 0)];
+        assert_eq!(selected.symbol(), "f");
+        assert!(selected.modifier.contains(Modifier::REVERSED));
+        let other = &buffer[(GUTTER as u16, 1)];
+        assert_eq!(other.symbol(), "s");
+        assert!(!other.modifier.contains(Modifier::REVERSED));
+        Ok(())
+    }
 }

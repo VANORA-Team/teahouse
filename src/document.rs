@@ -16,8 +16,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     markdown::{
-        FenceRenderer, Link, MarkdownOptions, MarkdownRenderer, MarkdownSource, MarkdownState,
-        MarkdownStyle, MarkdownText, Rendered, RowMapping, SourceRow, SourceSpan,
+        FenceRenderer, JoinSources, Link, MarkdownOptions, MarkdownRenderer, MarkdownSource,
+        MarkdownState, MarkdownStyle, MarkdownText, Rendered, RowMapping, SourceRow, SourceSpan,
     },
     text::{grapheme_width, wrap_tagged},
 };
@@ -147,6 +147,7 @@ struct CachedBlock {
     map: Vec<SourceRow>,
     mappings: Vec<RowMapping>,
     links: Vec<Link>,
+    joins: JoinSources,
 }
 
 impl CachedBlock {
@@ -154,7 +155,11 @@ impl CachedBlock {
         self.lines.as_slice().len()
     }
 
-    fn replace_tail(&mut self, first: usize, tail: Rendered) {
+    fn replace_tail(&mut self, first: usize, tail: MappedRender) {
+        let MappedRender {
+            rendered: tail,
+            joins,
+        } = tail;
         self.lines.replace_tail(first, tail.lines);
         self.map.truncate(first);
         self.map.extend(tail.rows);
@@ -163,24 +168,34 @@ impl CachedBlock {
         self.links
             .truncate(self.links.partition_point(|link| link.row < first));
         self.links.extend(tail.links);
+        self.joins
+            .truncate(self.joins.partition_point(|(row, _)| *row < first));
+        self.joins.extend(joins);
     }
 
     fn first_row_of_source(&self, byte: usize) -> usize {
         self.map.partition_point(|row| row.source.start < byte)
     }
 
-    fn row_for_byte(
+    fn row_for_source(
         &self,
-        byte: usize,
+        source: &Range<usize>,
         source_byte: Option<usize>,
         continuation: usize,
     ) -> Option<usize> {
+        let byte = source.start;
         let last = self
             .map
             .partition_point(|row| row.source.start <= byte)
             .checked_sub(1)?;
         let range = &self.map[last].source;
-        if !range.contains(&byte) {
+        // A blank row names a source boundary even though it spans no bytes.
+        let matches = if source.is_empty() {
+            range == source
+        } else {
+            range.contains(&byte)
+        };
+        if !matches {
             return None;
         }
         let first = self.first_row_of_source(range.start);
@@ -199,6 +214,13 @@ impl CachedBlock {
         } else {
             (first..=last).find(|&row| contains(row)).or(Some(fallback))
         }
+    }
+
+    fn join_sources(&self, row: usize) -> &[SourceSpan] {
+        self.joins
+            .binary_search_by_key(&row, |(row, _)| *row)
+            .ok()
+            .map_or(&[], |index| &self.joins[index].1)
     }
 
     fn link_at(&self, row: usize, column: usize) -> Option<String> {
@@ -269,12 +291,16 @@ impl Block {
             BlockKind::Text => layout_text(&self.source, width, prefix),
             BlockKind::Markdown => layout_markdown(&self.source, width, prefix),
         };
-        let height = first + tail.lines.len();
+        let height = first + tail.rendered.lines.len();
         if cached_prefix {
             let cached = self.cached.as_mut().expect("cached prefix");
             cached.replace_tail(first, tail);
             cached.revision = self.revision;
         } else if first == 0 {
+            let MappedRender {
+                rendered: tail,
+                joins,
+            } = tail;
             self.cached = Some(CachedBlock {
                 width,
                 revision: self.revision,
@@ -283,6 +309,7 @@ impl Block {
                 map: tail.rows,
                 mappings: tail.mappings,
                 links: tail.links,
+                joins,
             });
         }
         if remember {
@@ -332,7 +359,16 @@ impl Block {
     }
 }
 
-fn layout_text(source: &str, width: u16, prefix: &StablePrefix) -> (usize, Rendered, StablePrefix) {
+struct MappedRender {
+    rendered: Rendered,
+    joins: JoinSources,
+}
+
+fn layout_text(
+    source: &str,
+    width: u16,
+    prefix: &StablePrefix,
+) -> (usize, MappedRender, StablePrefix) {
     let mut rendered = Rendered::default();
     let mut stable = prefix.clone();
     let mut start = prefix.bytes;
@@ -385,7 +421,14 @@ fn layout_text(source: &str, width: u16, prefix: &StablePrefix) -> (usize, Rende
             stable.rows = prefix.rows + rendered.lines.len();
         }
     }
-    (prefix.rows, rendered, stable)
+    (
+        prefix.rows,
+        MappedRender {
+            rendered,
+            joins: Vec::new(),
+        },
+        stable,
+    )
 }
 
 /// Document's default fences always keep their code rows verbatim.
@@ -405,11 +448,11 @@ fn layout_markdown(
     source: &str,
     width: u16,
     prefix: &StablePrefix,
-) -> (usize, Rendered, StablePrefix) {
+) -> (usize, MappedRender, StablePrefix) {
     let style = MarkdownStyle::default();
     let renderer = MarkdownRenderer::new(&style, MarkdownOptions::default(), &PlainFences);
     let rest = &source[prefix.bytes..];
-    let text = MarkdownText::new(rest);
+    let text = MarkdownText::for_document(rest);
     let mut state = prefix.markdown.as_deref().cloned().unwrap_or_default();
     let prepared = MarkdownSource::new(&text, &mut state, renderer);
     if prefix.bytes != 0 && prepared.definitions_changed() {
@@ -423,10 +466,25 @@ fn layout_markdown(
     // A terminal escape can swallow physical newlines during normalization,
     // so in that case parser line counts cannot identify source byte cuts.
     let mut can_checkpoint = !rest.contains('\x1b');
+    let mut joins = Vec::new();
+    let mut segment_joins = Vec::new();
     loop {
         let in_fence = state.fence_open();
-        let segment = prepared.render(line, &mut state, usize::from(width), can_checkpoint);
+        let segment = prepared.render_with_join_sources(
+            line,
+            &mut state,
+            usize::from(width),
+            can_checkpoint,
+            Some(&mut segment_joins),
+        );
         let first_row = prefix.rows + rendered.lines.len();
+        joins.extend(segment_joins.drain(..).map(|(row, mut spans)| {
+            for span in &mut spans {
+                span.source.start += prefix.bytes;
+                span.source.end += prefix.bytes;
+            }
+            (first_row + row, spans)
+        }));
         rendered.lines.extend(segment.rendered.lines);
         rendered
             .rows
@@ -477,7 +535,18 @@ fn layout_markdown(
             };
         }
     }
-    (prefix.rows, rendered, stable)
+    (prefix.rows, MappedRender { rendered, joins }, stable)
+}
+
+/// A borrowed view of one painted row and its source mapping.
+pub(crate) struct MappedRow<'a> {
+    pub block: usize,
+    pub row: usize,
+    pub block_source: &'a str,
+    pub line: &'a Line<'static>,
+    pub source: &'a SourceRow,
+    pub mapping: &'a RowMapping,
+    pub join_sources: &'a [SourceSpan],
 }
 
 /// An ordered list of blocks that lays out incrementally.
@@ -637,6 +706,14 @@ impl Document {
         end
     }
 
+    // The block's start is measured, so its end is at most one layout away.
+    fn measure_block_end(&mut self, index: usize, width: u16) -> usize {
+        self.offsets
+            .get(index + 1)
+            .copied()
+            .unwrap_or_else(|| self.measure_next(width))
+    }
+
     fn measure_to(&mut self, index: usize, width: u16) -> usize {
         self.set_width(width);
         while self.offsets.len() <= index {
@@ -647,16 +724,56 @@ impl Document {
     }
 
     fn locate(&mut self, row: usize, width: u16) -> Option<usize> {
+        self.locate_with(row, width, |document, _| document.trim_cache())
+    }
+
+    fn locate_for_window(&mut self, row: usize, width: u16) -> Option<usize> {
+        let first_access = self.access;
+        let mut measured_rows = 0;
+        self.locate_with(row, width, |document, index| {
+            // Cached blocks beyond the measured prefix may be visible. Give
+            // the prefix layouts their own temporary budget until we can
+            // retain the visible blocks before trimming the entire cache.
+            if let Some(cached) = document.blocks[index]
+                .cached
+                .as_ref()
+                .filter(|cached| cached.used >= first_access)
+            {
+                measured_rows += cached.len();
+            }
+            while measured_rows > document.cache_limit {
+                let &(_, oldest) = document
+                    .evictable
+                    .range((first_access, 0)..)
+                    .next()
+                    .expect("a measured block has cached rows");
+                measured_rows -= document.blocks[oldest]
+                    .cached
+                    .as_ref()
+                    .expect("cached block")
+                    .len();
+                document.discard(oldest);
+            }
+        })
+    }
+
+    fn locate_with(
+        &mut self,
+        row: usize,
+        width: u16,
+        mut evict_prefix: impl FnMut(&mut Self, usize),
+    ) -> Option<usize> {
         self.set_width(width);
         while self.offsets.last().copied()? <= row {
-            if self.offsets.len() > self.len() {
+            let index = self.offsets.len() - 1;
+            if index == self.len() {
                 return None;
             }
             if self.measure_next(width) > row {
                 // Leave the destination ready for a caller that needs its rows.
                 break;
             }
-            self.trim_cache();
+            evict_prefix(self, index);
         }
         // Equal offsets denote empty blocks. The last equal offset skips them.
         Some(self.offsets.partition_point(|offset| *offset <= row) - 1)
@@ -1055,6 +1172,78 @@ impl Document {
         mapping
     }
 
+    /// Visits mapped rows in the given blocks, clipped to `window` when present.
+    /// A viewport keeps the rows already painted there. Full traversals can
+    /// evict each block as soon as they are done reading it.
+    pub(crate) fn visit_mapped_rows(
+        &mut self,
+        blocks: Range<usize>,
+        window: Option<Range<usize>>,
+        width: u16,
+        mut visit: impl FnMut(MappedRow<'_>),
+    ) {
+        let keep_window = window.is_some();
+        let (indices, rows) = if let Some(rows) = window {
+            if rows.is_empty() {
+                return;
+            }
+            let Some(first) = self.locate_for_window(rows.start, width) else {
+                self.trim_cache();
+                return;
+            };
+            // The caller may have already painted rows beyond the selection.
+            // Keep those measured blocks without seeking farther offscreen.
+            let last = blocks.end.max(self.offsets.len() - 1);
+            (first..last, rows)
+        } else {
+            let start = self.measure_to(blocks.start, width);
+            (blocks.clone(), start..usize::MAX)
+        };
+        let mut row = rows.start;
+        for index in indices {
+            if row >= rows.end {
+                break;
+            }
+            let start = self.offsets[index];
+            let selected = blocks.contains(&index);
+            let block = &self.blocks[index];
+            let already_painted = keep_window
+                && block.cached.as_ref().is_some_and(|cached| {
+                    cached.width == width && cached.revision == block.revision
+                });
+            // Geometry queries trim even a matching render. Defer eviction
+            // until the viewport blocks have been retained.
+            let stop = rows.end.min(self.measure_block_end(index, width));
+            if row < stop {
+                if selected {
+                    self.paint_block(index, width);
+                    let block = &self.blocks[index];
+                    let cached = block.cached.as_ref().expect("laid out block");
+                    for row in row..stop {
+                        let line = row - start;
+                        visit(MappedRow {
+                            block: index,
+                            row,
+                            block_source: &block.source,
+                            line: &cached.lines.as_slice()[line],
+                            source: &cached.map[line],
+                            mapping: &cached.mappings[line],
+                            join_sources: cached.join_sources(line),
+                        });
+                    }
+                }
+                if keep_window && (selected || already_painted) {
+                    self.retain(index);
+                }
+            }
+            if !keep_window {
+                self.trim_cache();
+            }
+            row = stop;
+        }
+        self.finish_window();
+    }
+
     /// Captures a row for later reading-position restoration or source selection.
     /// A selection can compare the returned [`DocumentAnchor::source_revision`]
     /// with [`Self::block_source_revision`] before reading its range.
@@ -1097,19 +1286,13 @@ impl Document {
     pub fn resolve_anchor(&mut self, anchor: &DocumentAnchor, width: u16) -> Option<usize> {
         let row = if let Some(index) = self.index_of_block(&anchor.block) {
             let start = self.measure_to(index, width);
-            let end = if self.offsets.len() == index + 1 {
-                self.measure_next(width)
-            } else {
-                self.offsets[index + 1]
-            };
+            let end = self.measure_block_end(index, width);
             if start == end {
                 self.neighbor_row(start, width)
             } else {
-                let local = if self.blocks[index].source_revision == anchor.source_revision
-                    && !anchor.source.source.is_empty()
-                {
-                    self.paint_block(index, width).row_for_byte(
-                        anchor.source.source.start,
+                let local = if self.blocks[index].source_revision == anchor.source_revision {
+                    self.paint_block(index, width).row_for_source(
+                        &anchor.source.source,
                         anchor.source_byte,
                         anchor.continuation,
                     )
@@ -1681,6 +1864,19 @@ mod tests {
         assert_eq!(document.resolve_anchor(&anchor, 12), None);
         document.push_text("before").push_text("successor");
         assert_eq!(document.resolve_anchor(&anchor, 12), Some(1));
+    }
+
+    #[test]
+    fn a_blank_reading_anchor_follows_its_source_across_reflow() {
+        let mut document = Document::new();
+        document.push_text("ab cd\n\nsecond");
+        let anchor = document.anchor_at(1, 20).unwrap();
+        assert_eq!(document.resolve_anchor(&anchor, 2), Some(2));
+
+        // An incompatible edit uses the original row even when the new
+        // source happens to have a blank line at the same byte offset.
+        assert!(document.replace(0, "ef gh\n\nthird"));
+        assert_eq!(document.resolve_anchor(&anchor, 2), Some(1));
     }
 
     // Streaming and replay have to agree: the same source arriving in pieces

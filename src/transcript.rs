@@ -20,7 +20,7 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::terminal_escape_sequence_len;
+use crate::text::{EscapeSequence, EscapeStep};
 
 /// The position after the last painted text, for a caret or a status line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +44,7 @@ pub struct TranscriptCursor {
 #[derive(Clone, Debug, Default)]
 pub struct Transcript {
     lines: Vec<String>,
+    pending_escape: Option<EscapeSequence>,
     /// The wrapped rows of `lines` at `width`, reused by the next paint.
     rows: Vec<String>,
     /// The first row of each wrapped source line in `rows`, so an append rewraps only
@@ -66,7 +67,8 @@ impl Transcript {
 
     /// Appends a complete message, keeping every line it contains.
     pub fn push_entry(&mut self, text: impl AsRef<str>) -> &mut Self {
-        let text = message(text.as_ref());
+        self.pending_escape = None;
+        let text = message(text.as_ref(), &mut None);
         for line in text.split('\n') {
             self.push_text(line.to_owned());
         }
@@ -75,10 +77,10 @@ impl Transcript {
 
     /// Extends the last line with a streamed chunk.
     ///
-    /// A chunk without line feeds only lengthens the current line. Each line feed in
-    /// the chunk starts a new line, and an empty transcript starts with one.
+    /// Line feeds in the plain text start new lines. A terminal escape can continue
+    /// into the next chunk without exposing its parameters in the text.
     pub fn push_chunk(&mut self, chunk: impl AsRef<str>) -> &mut Self {
-        let chunk = message(chunk.as_ref());
+        let chunk = message(chunk.as_ref(), &mut self.pending_escape);
         if chunk.is_empty() {
             return self;
         }
@@ -112,6 +114,7 @@ impl Transcript {
 
     /// Appends a blank separator unless the transcript already ends with one.
     pub fn push_gap(&mut self) -> &mut Self {
+        self.pending_escape = None;
         if self.lines.last().is_none_or(|line| !line.is_empty()) {
             self.push_text(String::new());
         }
@@ -121,6 +124,7 @@ impl Transcript {
     /// Removes every entry and scrolls back to the top.
     pub fn clear(&mut self) -> &mut Self {
         self.lines.clear();
+        self.pending_escape = None;
         self.rows.clear();
         self.starts.clear();
         self.width = None;
@@ -383,21 +387,31 @@ fn cursor_after(rows: &[String], area: Rect) -> Option<TranscriptCursor> {
 ///
 /// A terminal escape sequence is dropped whole: the paint path skips one as zero-width, so its
 /// parameter bytes must never reach the cells as text.
-fn message(text: &str) -> String {
+fn message(text: &str, pending_escape: &mut Option<EscapeSequence>) -> String {
     let mut clean = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
-            rest = &rest[sequence_len..];
+    for ch in text.chars() {
+        if let Some(sequence) = *pending_escape {
+            match sequence.advance(u8::try_from(ch).unwrap_or(0x80)) {
+                EscapeStep::More(next) => {
+                    *pending_escape = Some(next);
+                    continue;
+                }
+                EscapeStep::Complete => {
+                    *pending_escape = None;
+                    continue;
+                }
+                EscapeStep::Invalid => *pending_escape = None,
+            }
+        }
+        if ch == '\x1b' {
+            *pending_escape = Some(EscapeSequence::Start);
             continue;
         }
-        let ch = rest.chars().next().expect("a non-empty string has a char");
         clean.push(if ch != '\n' && ch.is_control() {
             ' '
         } else {
             ch
         });
-        rest = &rest[ch.len_utf8()..];
     }
     clean
 }
@@ -442,11 +456,22 @@ mod tests {
 
     #[test]
     fn control_characters_and_tabs_never_reach_the_cell_grid() {
+        let input = concat!(
+            "a\tb\u{7f}c\rd\x1b[31me\x1b(Bf",
+            "\x1b]0;title\ncontinued\x07",
+            "\x1bPpayload\x1b\\",
+            "g\x1b[m",
+        );
         let mut transcript = Transcript::new();
-        transcript.push_entry("a\tb\u{7f}c\rd\u{1b}[31me\x1b(Bf\u{1b}[m");
-        assert_eq!(transcript.text(), "a b c def");
-        let rows = painted(&mut transcript, 40, 1);
-        assert_eq!(rows[0], "a b c def");
+        transcript.push_entry(input);
+        assert_eq!(painted(&mut transcript, 40, 1), ["a b c defg"]);
+
+        for (split, _) in input.char_indices() {
+            let mut transcript = Transcript::new();
+            transcript.push_chunk(&input[..split]);
+            transcript.push_chunk(&input[split..]);
+            assert_eq!(transcript.text(), "a b c defg", "split at byte {split}");
+        }
     }
 
     #[test]

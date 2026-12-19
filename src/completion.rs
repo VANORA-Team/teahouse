@@ -10,10 +10,11 @@ use crate::{Component, ComponentContext, Dispatch, ListItem, PanelEvent};
 ///
 /// Enter and Tab submit the selected candidate as a
 /// [`PanelEvent::Submitted`]. The arrows, Home and End move the selection and
-/// the page keys move it by the visible height, which the list keeps in view.
-/// While it has candidates the list takes Tab before the panel's focus cycle,
-/// so a host does not have to special-case the key; an empty list leaves every
-/// key to the panel.
+/// the page keys move it by the visible height. The list keeps the selection
+/// within its own viewport, which a scrolling parent can clip.
+/// While it has candidates the list takes plain Tab before the panel's focus
+/// cycle. Shift+Tab still cycles focus backward. An empty list leaves every key
+/// to the panel.
 ///
 /// [`Completion::filter`] narrows the candidates as a query is typed: only the
 /// labels that contain the query without case stay visible, and the candidate
@@ -26,6 +27,9 @@ pub struct Completion {
     query: String,
     selected: usize,
     top: usize,
+    allocated_height: usize,
+    // Keyboard navigation can advance the viewport before that movement is painted.
+    painted_top: Option<usize>,
 }
 
 impl Completion {
@@ -37,6 +41,8 @@ impl Completion {
             query: String::new(),
             selected: 0,
             top: 0,
+            allocated_height: 0,
+            painted_top: None,
         }
     }
 
@@ -56,7 +62,7 @@ impl Completion {
     pub fn filter(&mut self, query: &str) {
         let chosen = self.visible.get(self.selected).copied();
         self.query = query.to_lowercase();
-        self.visible = self
+        let visible = self
             .all
             .iter()
             .enumerate()
@@ -65,6 +71,10 @@ impl Completion {
             })
             .map(|(index, _)| index)
             .collect();
+        if self.visible != visible {
+            self.painted_top = None;
+        }
+        self.visible = visible;
         self.selected = chosen
             .and_then(|chosen| self.visible.iter().position(|visible| *visible == chosen))
             .unwrap_or(0);
@@ -81,22 +91,28 @@ impl Completion {
         self.selected = index.min(self.visible.len().saturating_sub(1));
     }
 
-    /// Replace the candidates and drop any query, keeping the selection when
-    /// it still exists.
+    /// Replace the candidates and drop any query. Keep the selected id if it
+    /// survives, otherwise keep the old visible index clamped to the new list.
     pub fn set_items(&mut self, items: Vec<ListItem>) {
+        let selected = self
+            .selected_item()
+            .and_then(|chosen| items.iter().position(|item| item.id == chosen.id));
+        self.painted_top = None;
         self.all = items;
         self.query.clear();
         self.visible = (0..self.all.len()).collect();
-        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+        self.select(selected.unwrap_or(self.selected));
         self.top = self.top.min(self.selected);
     }
 
-    fn submit(&self, id: &str) -> Dispatch {
-        let Some(item) = self
-            .visible
+    fn selected_item(&self) -> Option<&ListItem> {
+        self.visible
             .get(self.selected)
-            .and_then(|index| self.all.get(*index))
-        else {
+            .and_then(|&index| self.all.get(index))
+    }
+
+    fn submit(&self, id: &str) -> Dispatch {
+        let Some(item) = self.selected_item() else {
             return Dispatch::Ignored;
         };
         Dispatch::Event(PanelEvent::Submitted {
@@ -105,43 +121,46 @@ impl Completion {
         })
     }
 
-    /// Move the selection and keep it inside a viewport `height` rows tall.
-    fn move_to(&mut self, index: usize, height: usize) {
-        self.selected = index.min(self.visible.len().saturating_sub(1));
+    fn move_to(&mut self, index: usize, cx: &ComponentContext<'_>) {
+        self.select(index);
+        // Keep the list's own viewport stable when its parent clips either end.
+        // Without a reported allocation, the visible bottom is a lower bound.
+        let height = self
+            .allocated_height
+            .max(cx.content_row(cx.area.bottom()))
+            .max(1);
+        self.top = self.top.min(self.len().saturating_sub(height));
         if self.selected < self.top {
             self.top = self.selected;
-        } else if height > 0 && self.selected >= self.top + height {
+        } else if self.selected - self.top >= height {
             self.top = self.selected + 1 - height;
         }
     }
 }
 
 impl Component for Completion {
+    fn set_allocated_height(&mut self, height: usize) {
+        self.allocated_height = height;
+    }
+
     fn captures_key(&self, key: &KeyEvent) -> bool {
-        matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !self.visible.is_empty()
+        key.code == KeyCode::Tab
+            && key.kind != KeyEventKind::Release
+            && key.modifiers.is_empty()
+            && self.selected_item().is_some()
     }
 
     fn render(&mut self, frame: &mut Frame<'_>, cx: &ComponentContext<'_>) {
-        let height = usize::from(cx.area.height);
-        if cx.area.is_empty() || height == 0 || self.visible.is_empty() {
+        self.painted_top = None;
+        if cx.area.is_empty() || self.visible.is_empty() {
             return;
         }
-        self.move_to(self.selected, height);
-        let shown: Vec<&ListItem> = self
-            .visible
-            .iter()
-            .skip(self.top)
-            .take(height)
-            .filter_map(|index| self.all.get(*index))
-            .collect();
-        for (offset, item) in shown.into_iter().enumerate() {
-            let index = self.top + offset;
-            let row = Rect::new(
-                cx.area.x,
-                cx.area.y + u16::try_from(offset).unwrap_or_default(),
-                cx.area.width,
-                1,
-            );
+        self.move_to(self.selected, cx);
+        self.painted_top = Some(self.top);
+        let start = self.top.saturating_add(cx.content_offset);
+        for (index, y) in (start..self.len()).zip(cx.area.y..cx.area.bottom()) {
+            let item = &self.all[self.visible[index]];
+            let row = Rect::new(cx.area.x, y, cx.area.width, 1);
             let style = if index == self.selected {
                 cx.style.patch(cx.highlight)
             } else {
@@ -156,29 +175,31 @@ impl Component for Completion {
         if self.visible.is_empty() {
             return Dispatch::Ignored;
         }
-        let height = usize::from(cx.area.height.max(1));
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() => {
+                let page = usize::from(cx.area.height.max(1));
                 let index = match key.code {
                     KeyCode::Up => self.selected.saturating_sub(1),
                     KeyCode::Down => self.selected.saturating_add(1),
                     KeyCode::Home => 0,
                     KeyCode::End => self.visible.len() - 1,
-                    KeyCode::PageUp => self.selected.saturating_sub(height),
-                    KeyCode::PageDown => self.selected.saturating_add(height),
+                    KeyCode::PageUp => self.selected.saturating_sub(page),
+                    KeyCode::PageDown => self.selected.saturating_add(page),
                     KeyCode::Enter | KeyCode::Tab => return self.submit(cx.id),
                     _ => return Dispatch::Ignored,
                 };
-                self.move_to(index, height);
+                self.move_to(index, cx);
                 Dispatch::Handled
             }
             Event::Mouse(mouse) if cx.area.contains((mouse.column, mouse.row).into()) => {
                 if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
                     return Dispatch::Ignored;
                 }
-                let row = self.top + usize::from(mouse.row - cx.area.y);
-                if row < self.visible.len() {
-                    self.move_to(row, height);
+                if let Some(top) = self.painted_top {
+                    let row = top.saturating_add(cx.content_row(mouse.row));
+                    if row < self.visible.len() {
+                        self.selected = row;
+                    }
                 }
                 Dispatch::Handled
             }
@@ -234,6 +255,25 @@ mod tests {
     }
 
     #[test]
+    fn back_tab_cycles_from_completion_to_the_input() {
+        let mut panel = Panel::new(Widget::column(vec![
+            Widget::input("input", ""),
+            Widget::component("pick", Completion::new(items(3))),
+            Widget::input("after", ""),
+        ]));
+        paint(&mut panel, 10, 4);
+        for (code, modifiers) in [
+            (KeyCode::BackTab, KeyModifiers::NONE),
+            (KeyCode::Tab, KeyModifiers::SHIFT),
+        ] {
+            panel.dispatch(&key(KeyCode::Tab));
+            assert_eq!(panel.focused(), Some("pick"));
+            panel.dispatch(&Event::Key(KeyEvent::new(code, modifiers)));
+            assert_eq!(panel.focused(), Some("input"), "{code:?} {modifiers:?}");
+        }
+    }
+
+    #[test]
     fn a_long_list_scrolls_to_keep_the_selection_visible() {
         let mut panel = Panel::new(Widget::component("pick", Completion::new(items(10))));
         paint(&mut panel, 10, 3);
@@ -251,11 +291,62 @@ mod tests {
     fn a_click_selects_the_row_under_the_pointer() {
         let mut panel = Panel::new(Widget::component("pick", Completion::new(items(10))));
         paint(&mut panel, 10, 3);
+        panel.dispatch(&key(KeyCode::End));
+        // The key moves the list, but the pointer still covers the painted row.
         assert_eq!(panel.dispatch(&click(0, 2)), None);
-        assert!(matches!(
+        assert_eq!(
             panel.dispatch(&key(KeyCode::Enter)),
-            Some(PanelEvent::Submitted { value, .. }) if value == "i2"
-        ));
+            Some(PanelEvent::Submitted {
+                id: "pick".into(),
+                value: "i2".into(),
+            }),
+        );
+    }
+
+    #[test]
+    fn parent_scroll_clips_the_painted_candidates_and_their_hits_together() {
+        fn painted(panel: &mut Panel) -> String {
+            let screen = paint(panel, 10, 4);
+            (0..4)
+                .map(|row| screen.backend().buffer()[(0, row)].symbol())
+                .collect()
+        }
+
+        let view = |completion, height| {
+            Widget::scroll(
+                "page",
+                Widget::component("pick", completion).rows_for(move |_| height),
+            )
+        };
+        // The last candidate fits the eight-row allocation, even if a shorter
+        // previous allocation made the list scroll internally.
+        for (selected, initial_height) in [(7, 8), (0, 8), (7, 3)] {
+            let items = (1..=8)
+                .map(|n| ListItem::new(n.to_string(), n.to_string()))
+                .collect();
+            let mut completion = Completion::new(items);
+            completion.select(selected);
+            let mut panel = Panel::new(view(completion, initial_height));
+            if initial_height < 8 {
+                painted(&mut panel);
+                panel.replace(view(Completion::new(Vec::new()), 8));
+            }
+            let first = painted(&mut panel);
+            assert_eq!(panel.route(&key(KeyCode::PageDown)), Dispatch::Handled);
+            let second = painted(&mut panel);
+            // The clicks belong to this frame. The next paint can reveal focus again.
+            let chosen: String = (0..4)
+                .map(|row| {
+                    panel.dispatch(&click(0, row));
+                    submitted(&mut panel).expect("clicked a candidate")
+                })
+                .collect();
+            assert_eq!(
+                (first.as_str(), second.as_str(), chosen.as_str()),
+                ("1234", "5678", "5678"),
+                "initial selection {selected}, initial height {initial_height}"
+            );
+        }
     }
 
     fn line(text: &str) -> Line<'static> {
@@ -286,6 +377,53 @@ mod tests {
         assert_eq!(completion.len(), 3, "an empty query shows everything");
         completion.filter("nothing");
         assert!(completion.is_empty());
+    }
+
+    #[test]
+    fn refreshing_items_clears_the_query_and_keeps_the_selected_id() {
+        let mut completion = Completion::new(labelled(&[("a", "apple"), ("b", "banana")]));
+        completion.filter("banana");
+        let mut panel = Panel::new(Widget::component("pick", completion));
+
+        let completion = panel.component_mut::<Completion>("pick").unwrap();
+        completion.set_items(labelled(&[("a", "apple"), ("b", "ripe fruit")]));
+        assert_eq!(completion.len(), 2);
+        assert_eq!(submitted(&mut panel).as_deref(), Some("b"));
+
+        for (entries, expected) in [
+            (&[("a", "apple"), ("c", "cherry")][..], "c"),
+            (&[("a", "apple")][..], "a"),
+        ] {
+            panel
+                .component_mut::<Completion>("pick")
+                .unwrap()
+                .set_items(labelled(entries));
+            assert_eq!(submitted(&mut panel).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn changing_the_candidates_retires_mouse_targets_until_the_next_paint() {
+        let updates: [fn(&mut Completion); 2] = [
+            |completion| completion.filter("be"),
+            |completion| completion.set_items(labelled(&[("b", "beta"), ("c", "berry")])),
+        ];
+        for update in updates {
+            let mut completion =
+                Completion::new(labelled(&[("a", "apple"), ("b", "beta"), ("c", "berry")]));
+            completion.select(2);
+            let mut panel = Panel::new(Widget::component("pick", completion));
+            paint(&mut panel, 10, 3);
+            update(panel.component_mut::<Completion>("pick").unwrap());
+
+            // The old first row showed "apple", which is no longer a candidate.
+            panel.dispatch(&click(0, 0));
+            assert_eq!(submitted(&mut panel).as_deref(), Some("c"));
+
+            paint(&mut panel, 10, 3);
+            panel.dispatch(&click(0, 0));
+            assert_eq!(submitted(&mut panel).as_deref(), Some("b"));
+        }
     }
 
     #[test]

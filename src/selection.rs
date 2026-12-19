@@ -6,7 +6,7 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    document::{BlockKey, Document},
+    document::{BlockKey, Document, MappedRow},
     markdown::{RowMapping, SourceSpan},
 };
 
@@ -100,57 +100,21 @@ impl SourceSelection {
             })
     }
 
-    fn slice(&self, index: usize) -> Option<&Range<usize>> {
-        self.slices
-            .get(index.checked_sub(self.first)?)
-            .map(|slice| &slice.bytes)
-    }
-
-    // With a viewport, only the blocks that intersect that window need row
-    // mappings. In particular, do not resolve a distant selection endpoint.
     fn visit_rows(
         &self,
         document: &mut Document,
         width: u16,
         window: Option<Range<usize>>,
-        mut visit: impl FnMut(&mut Document, usize, usize, &Range<usize>, RowMapping),
+        mut visit: impl FnMut(MappedRow<'_>, &Range<usize>),
     ) {
         if self.slices.is_empty() || !self.is_valid(document) {
             return;
         }
-        let (mut index, mut row, limit) = if let Some(window) = window {
-            if window.is_empty() {
-                return;
-            }
-            let Some(anchor) = document.anchor_at(window.start, width) else {
-                return;
-            };
-            let Some(index) = document.index_of_block(anchor.block()) else {
-                return;
-            };
-            (index, window.start, window.end)
-        } else {
-            let Some(row) = document.row_of_block(self.first, width) else {
-                return;
-            };
-            (self.first, row, usize::MAX)
-        };
-        while row < limit && index < self.first + self.slices.len() {
-            let end = limit.min(
-                document
-                    .row_of_block(index + 1, width)
-                    .unwrap_or_else(|| document.line_count(width)),
-            );
-            if let Some(bytes) = self.slice(index) {
-                for row in row..end {
-                    if let Some(mapping) = document.row_mapping(row, width) {
-                        visit(document, index, row, bytes, mapping);
-                    }
-                }
-            }
-            row = end;
-            index += 1;
-        }
+        let blocks = self.first..self.first + self.slices.len();
+        document.visit_mapped_rows(blocks, window, width, |row| {
+            let bytes = &self.slices[row.block - self.first].bytes;
+            visit(row, bytes);
+        });
     }
 }
 
@@ -391,42 +355,40 @@ impl Selection {
         let mut out = String::new();
         if let Some(source) = &self.source {
             let mut previous: Option<(usize, usize, bool)> = None;
-            source.visit_rows(
-                document,
-                width,
-                None,
-                |document, index, row, bytes, mapping| {
-                    let mut spans =
-                        selected_spans(&mapping, bytes, SourceSpan::clip_source).peekable();
-                    let has_text = spans.peek().is_some();
-                    let bounds = row_source_bounds(&mapping).or_else(|| {
-                        document
-                            .anchor_at(row, width)
-                            .map(|anchor| anchor.source().source.clone())
-                    });
-                    let Some(bounds) = bounds else { return };
-                    if let Some((previous_index, previous_end, previous_has_text)) = previous {
-                        if previous_index == index {
-                            let source =
-                                document.block_source(index).expect("selected block exists");
-                            push_selected_join(
-                                &mut out,
-                                mapping.join.as_deref(),
-                                source,
-                                previous_end..bounds.start,
-                                bytes,
-                                previous_has_text && has_text,
-                            );
-                        } else {
-                            out.push('\n');
-                        }
+            source.visit_rows(document, width, None, |row, bytes| {
+                let mut spans =
+                    selected_spans(row.mapping, bytes, SourceSpan::clip_source).peekable();
+                let has_text = spans.peek().is_some();
+                let bounds =
+                    row_source_bounds(row.mapping).unwrap_or_else(|| row.source.source.clone());
+                if let Some((previous_index, previous_end, previous_has_text)) = previous {
+                    if previous_index == row.block && !row.join_sources.is_empty() {
+                        let separator = row.mapping.join.as_deref().expect("mapped soft wrap");
+                        out.extend(
+                            row.join_sources
+                                .iter()
+                                .filter_map(|span| span.clip_source(bytes))
+                                .map(|span| &separator[span.bytes]),
+                        );
+                    } else if previous_index == row.block {
+                        push_selected_join(
+                            &mut out,
+                            row.mapping.join.as_deref(),
+                            row.block_source,
+                            previous_end..bounds.start,
+                            bytes,
+                            previous_has_text && has_text,
+                        );
+                    } else {
+                        out.push('\n');
                     }
-                    if has_text && let Some(text) = document.row_text(row, width) {
-                        out.extend(spans.map(|span| &text[span.bytes.clone()]));
-                    }
-                    previous = Some((index, bounds.end, has_text));
-                },
-            );
+                }
+                if has_text {
+                    let text = row.line.to_string();
+                    out.extend(spans.map(|span| &text[span.bytes]));
+                }
+                previous = Some((row.block, bounds.end, has_text));
+            });
         } else {
             let mut first = true;
             self.visit_visual_rows(
@@ -479,11 +441,9 @@ impl Selection {
     pub fn spans(&self, document: &mut Document, width: u16) -> Vec<(usize, Range<usize>)> {
         let mut result = Vec::new();
         if let Some(source) = &self.source {
-            source.visit_rows(document, width, None, |document, _, row, bytes, mapping| {
-                let spans = selected_spans(&mapping, bytes, SourceSpan::clip_source);
-                if let Some(text) = document.row_text(row, width) {
-                    character_spans(&mut result, row, &text, spans);
-                }
+            source.visit_rows(document, width, None, |row, bytes| {
+                let spans = selected_spans(row.mapping, bytes, SourceSpan::clip_source);
+                character_spans(&mut result, row.row, &row.line.to_string(), spans);
             });
         } else {
             self.visit_visual_rows(
@@ -533,9 +493,9 @@ impl Selection {
             }
         };
         if let Some(source) = &self.source {
-            source.visit_rows(document, width, Some(rows), |_, _, row, bytes, mapping| {
-                for span in selected_spans(&mapping, bytes, SourceSpan::clip_source) {
-                    paint(row, &span);
+            source.visit_rows(document, width, Some(rows), |row, bytes| {
+                for span in selected_spans(row.mapping, bytes, SourceSpan::clip_source) {
+                    paint(row.row, &span);
                 }
             });
         } else {
@@ -820,6 +780,83 @@ mod tests {
         let mut selection = Selection::from_document(&mut document, 0, 9, 40).unwrap();
         assert!(selection.extend_in_document(&mut document, 0, 13, 40));
         assert_eq!(selection.text(&mut document, 10), "keep");
+    }
+
+    #[test]
+    fn source_selection_paint_reuses_an_oversized_viewport_block() {
+        use ratatui::style::Color;
+
+        // A direct read at the narrower width leaves the prefix at that
+        // width unmeasured, even though the block itself is already painted.
+        for (width, cache_limit) in [(20, 1), (6, 1), (6, 4)] {
+            let mut document = Document::new().with_cache_limit(cache_limit);
+            document
+                .push_text("prefix")
+                .push_text("first\nchosen\nlast")
+                .push_text("suffix");
+            let mut selection = Selection::from_document(&mut document, 2, 1, 20).unwrap();
+            assert!(selection.extend_in_document(&mut document, 2, 4, 20));
+            let suffix = (cache_limit > 1).then(|| document.block_rows(2, width).unwrap().clone());
+            let painted = document.block_rows(1, width).unwrap().clone();
+            if width == 20 {
+                // A preceding taller viewport may have left the neighboring blocks cached.
+                document.rows_from(0, 5, width);
+            }
+
+            let area = Rect::new(1, 1, 6, 1);
+            let mut buffer = Buffer::empty(area);
+            selection.paint(
+                &mut document,
+                width,
+                area,
+                2,
+                &mut buffer,
+                Style::new().fg(Color::Red),
+            );
+            let highlighted: Vec<_> = (area.x..area.right())
+                .filter(|&x| buffer[(x, area.y)].style().fg == Some(Color::Red))
+                .collect();
+            assert_eq!(highlighted, [2, 3, 4]);
+            assert_eq!(document.cached_rows(), painted.len().max(cache_limit));
+            assert!(
+                std::sync::Arc::ptr_eq(&painted, document.block_rows(1, width).unwrap()),
+                "width {width}"
+            );
+            if let Some(suffix) = suffix {
+                // The newly measured prefix is more recent than the suffix.
+                assert!(!std::sync::Arc::ptr_eq(
+                    &suffix,
+                    document.block_rows(2, width).unwrap()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn source_selection_copies_expanded_tabs_at_a_soft_wrap() {
+        let cases = [
+            ("a\tb", 1..4, "\t", "   "),
+            ("a \t b", 2..6, "\t ", "    "),
+            // The combining mark keeps the last space of the tab on the
+            // second row. The neighboring source space isn't selected.
+            ("a \t\u{301}b", 2..5, "\t\u{301}", "   \u{301}"),
+            ("`a\t` b", 1..5, "\t` ", "    "),
+        ];
+        for (input, columns, source, text) in cases {
+            let mut document = Document::new();
+            document.push_markdown(format!("a b\n\nc\n\n{input}"));
+            let mut selection =
+                Selection::from_document(&mut document, 4, columns.start, 20).unwrap();
+            assert!(selection.extend_in_document(&mut document, 4, columns.end, 20));
+            assert_eq!(selection.text(&mut document, 20), text, "{input:?}");
+            assert_eq!(selection.source(&mut document, 2), source, "{input:?}");
+            assert_eq!(selection.text(&mut document, 2), text, "{input:?}");
+
+            // Appending reparses the selected line from a checkpoint after
+            // the first blank. The join still uses block-relative bytes.
+            assert!(document.append(0, "\n\nmore"));
+            assert_eq!(selection.text(&mut document, 2), text, "{input:?}");
+        }
     }
 
     #[test]

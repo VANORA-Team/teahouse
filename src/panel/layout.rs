@@ -286,9 +286,7 @@ impl Widget {
                             .saturating_mul(spacing.gap.into()),
                         usize::saturating_add,
                     ),
-                    Direction::Horizontal => {
-                        children.iter().map(Self::natural_height).max().unwrap_or(0)
-                    }
+                    Direction::Horizontal => spacing.row_height(children),
                 };
                 content
                     .saturating_add(spacing.padding.top.into())
@@ -422,15 +420,95 @@ impl Slot {
             floor: 0,
         }
     }
+
+    fn shrink_weight(&self) -> u128 {
+        u128::from(self.shrink) * self.length as u128
+    }
 }
 
-// Cache lengths, not absolute rectangles. Moving a pane or scrolling its
-// parent changes the origin but leaves its child allocation intact.
+fn shrink_slots(slots: &mut [Slot], mut deficit: usize) {
+    let mut weight: u128 = slots.iter().map(Slot::shrink_weight).sum();
+    while deficit > 0 && weight > 0 {
+        let share = |slot: &Slot, remainder: &mut u128| {
+            let numerator = deficit as u128 * slot.shrink_weight() + *remainder;
+            *remainder = numerator % weight;
+            (numerator / weight) as usize
+        };
+        let mut remainder = 0;
+        let mut remaining_deficit = deficit;
+        let mut remaining_weight = weight;
+        // Freeze slots that cannot give up their whole share. The other slots
+        // keep their original weights until the remaining shortfall is shared.
+        for slot in slots.iter_mut().filter(|slot| slot.shrink > 0) {
+            let room = slot.length - slot.floor;
+            if share(slot, &mut remainder) > room {
+                remaining_deficit -= room;
+                remaining_weight -= slot.shrink_weight();
+                slot.length = slot.floor;
+                slot.shrink = 0;
+            }
+        }
+        if remaining_weight == weight {
+            // All shares fit. Carry the remainder in child order as before.
+            let mut remainder = 0;
+            for slot in slots.iter_mut().filter(|slot| slot.shrink > 0) {
+                slot.length -= share(slot, &mut remainder);
+            }
+            return;
+        }
+        deficit = remaining_deficit;
+        weight = remaining_weight;
+    }
+}
+
+fn grow_slots(slots: &mut [Slot], mut free: usize) {
+    // Freeze capped panes before distributing the rest. Otherwise a cap
+    // late in the row would benefit only the siblings that follow it.
+    let mut weight: u64 = slots.iter().map(|slot| slot.weight).sum();
+    while weight > 0 && free > 0 {
+        let before = weight;
+        for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
+            let remaining = slot.cap - slot.length;
+            if remaining <= (free as u64 * slot.weight / weight) as usize {
+                free -= remaining;
+                weight -= slot.weight;
+                slot.length = slot.cap;
+                slot.weight = 0;
+            }
+        }
+        if weight == before {
+            break;
+        }
+    }
+    // Preserve the original rounding order for unconstrained layouts.
+    let mut remainder = 0;
+    let constrained = slots
+        .iter()
+        .any(|slot| slot.weight > 0 && slot.cap != usize::MAX);
+    for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
+        let numerator = free as u64 * slot.weight + remainder;
+        let extra = (numerator / weight) as usize;
+        slot.length += extra;
+        if constrained {
+            // Bound rounding to one extra cell per pane to respect every cap.
+            remainder = numerator % weight;
+        } else {
+            free -= extra;
+            weight -= slot.weight;
+        }
+    }
+}
+
+// Positions are relative to the padded origin, so scrolling and moving a pane
+// can reuse the same allocation.
+struct Placement {
+    offset: usize,
+    length: usize,
+}
+
 struct CachedLayout {
     capacity: usize,
-    intrinsic: bool,
-    gap: usize,
-    lengths: Arc<[usize]>,
+    placements: Arc<[Placement]>,
 }
 
 impl Spacing {
@@ -446,26 +524,62 @@ impl Spacing {
         components: &mut HashMap<WidgetKey, ComponentState>,
         epoch: u64,
     ) {
-        let widths = self.child_widths(direction, children, width);
-        for (child, width) in children.iter().zip(widths) {
-            child.measure_rows(width, components, epoch);
+        let width = self.inner_width(width);
+        match direction {
+            Direction::Horizontal => {
+                // Wrapping uses each child's clipped allocation, after the
+                // preceding children and gaps have taken their space.
+                let placements = self.placements(direction, children, usize::from(width), false);
+                for (child, placement) in children.iter().zip(placements.iter()) {
+                    if placement.length != 0 {
+                        child.measure_rows(placement.length as u16, components, epoch);
+                    }
+                }
+            }
+            Direction::Vertical => {
+                let cached = self.cache.lock().unwrap().is_some();
+                let mut changed = false;
+                for child in children {
+                    let previous =
+                        (cached && !changed).then(|| child.allocation(direction, false).length);
+                    child.measure_rows(width, components, epoch);
+                    changed |= previous
+                        .is_some_and(|length| length != child.allocation(direction, false).length);
+                }
+                if changed {
+                    // A finite column can keep its height even when a newly
+                    // measured child needs a different main-axis allocation.
+                    *self.cache.lock().unwrap() = None;
+                }
+            }
         }
     }
 
-    /// Measure at the widths used for painting so a wrapped child reserves
-    /// enough rows even when it receives only part of a row's width.
-    fn child_widths(&self, direction: Direction, children: &[Widget], width: u16) -> Vec<u16> {
-        let width = width
-            .saturating_sub(self.padding.left)
-            .saturating_sub(self.padding.right);
-        if matches!(direction, Direction::Vertical) {
-            return vec![width; children.len()];
-        }
-        self.allocate(direction, children, usize::from(width), false)
-            .lengths
+    fn row_height(&self, children: &[Widget]) -> usize {
+        let placements = self
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|layout| Arc::clone(&layout.placements));
+        // A child with no columns cannot contribute any painted rows.
+        children
             .iter()
-            .map(|length| (*length).min(u16::MAX as usize) as u16)
-            .collect()
+            .enumerate()
+            .filter(|(index, _)| {
+                placements
+                    .as_ref()
+                    .is_none_or(|placements| placements[*index].length != 0)
+            })
+            .map(|(_, child)| child.natural_height())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn inner_width(&self, width: u16) -> u16 {
+        width
+            .saturating_sub(self.padding.left)
+            .saturating_sub(self.padding.right)
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -481,10 +595,7 @@ impl Spacing {
         let pad = self.padding;
         bounds.x = bounds.x.saturating_add(pad.left);
         bounds.y = bounds.y.saturating_add(pad.top.into());
-        bounds.width = bounds
-            .width
-            .saturating_sub(pad.left)
-            .saturating_sub(pad.right);
+        bounds.width = self.inner_width(bounds.width);
         bounds.height = bounds
             .height
             .saturating_sub(pad.top.into())
@@ -493,50 +604,14 @@ impl Spacing {
             Direction::Horizontal => usize::from(bounds.width),
             Direction::Vertical => bounds.height,
         };
-        let mut cache = self.cache.lock().unwrap();
-        let intrinsic = bounds.intrinsic;
-        // A measured child changes the lengths an intrinsic column needs
-        // without changing its capacity, which a scroll region pads to at
-        // least the viewport, so those lengths come from the current
-        // measurements on every pass.
-        let reusable = !(intrinsic && matches!(direction, Direction::Vertical));
-        let layout = match &*cache {
-            Some(cached)
-                if reusable && cached.capacity == capacity && cached.intrinsic == intrinsic =>
-            {
-                cached
-            }
-            _ => cache.insert(self.allocate(direction, children, capacity, intrinsic)),
-        };
-        let lengths = Arc::clone(&layout.lengths);
-        let gap = layout.gap;
-        drop(cache);
+        let placements = self.placements(direction, children, capacity, bounds.intrinsic);
         let cross = self.cross;
-        // Whatever fixed children leave over is spread by `main`: a share in
-        // front, or an extra slice between each pair.
-        let occupied = lengths.iter().copied().fold(
-            gap.saturating_mul(lengths.len().saturating_sub(1)),
-            usize::saturating_add,
-        );
-        let leftover = capacity.saturating_sub(occupied);
-        let (start, extra) = match self.main {
-            Justify::Start => (0, 0),
-            Justify::Center => (leftover / 2, 0),
-            Justify::End => (leftover, 0),
-            Justify::SpaceBetween if lengths.len() > 1 => (0, leftover / (lengths.len() - 1)),
-            Justify::SpaceBetween => (0, 0),
-            Justify::SpaceAround => (
-                leftover / lengths.len().max(1) / 2,
-                leftover / lengths.len().max(1),
-            ),
-        };
-        let mut used = start;
-        (0..lengths.len()).map(move |index| {
-            let length = lengths[index].min(capacity - used);
-            let child = match direction {
+        (0..placements.len()).map(move |index| {
+            let Placement { offset, length } = placements[index];
+            match direction {
                 Direction::Horizontal => {
                     let mut child = Bounds {
-                        x: bounds.x.saturating_add(used as u16),
+                        x: bounds.x.saturating_add(offset as u16),
                         width: length as u16,
                         ..bounds
                     };
@@ -559,17 +634,35 @@ impl Spacing {
                     }
                 }
                 Direction::Vertical => Bounds {
-                    y: bounds.y.saturating_add(as_offset(used)),
+                    y: bounds.y.saturating_add(as_offset(offset)),
                     height: length,
                     ..bounds
                 },
-            };
-            used = (used + length)
-                .saturating_add(gap)
-                .saturating_add(extra)
-                .min(capacity);
-            child
+            }
         })
+    }
+
+    fn placements(
+        &self,
+        direction: Direction,
+        children: &[Widget],
+        capacity: usize,
+        intrinsic: bool,
+    ) -> Arc<[Placement]> {
+        // An intrinsic column can depend on measurements throughout the tree
+        // below it, so build its placement from those heights on each pass.
+        if intrinsic && matches!(direction, Direction::Vertical) {
+            return self.allocate(direction, children, capacity, true);
+        }
+        let mut cache = self.cache.lock().unwrap();
+        let layout = match &*cache {
+            Some(cached) if cached.capacity == capacity => cached,
+            _ => cache.insert(CachedLayout {
+                capacity,
+                placements: self.allocate(direction, children, capacity, false),
+            }),
+        };
+        Arc::clone(&layout.placements)
     }
 
     fn allocate(
@@ -578,7 +671,7 @@ impl Spacing {
         children: &[Widget],
         capacity: usize,
         intrinsic: bool,
-    ) -> CachedLayout {
+    ) -> Arc<[Placement]> {
         let mut slots: Vec<_> = children
             .iter()
             .map(|child| child.allocation(direction, intrinsic))
@@ -590,69 +683,44 @@ impl Spacing {
             usize::from(self.gap).saturating_mul(gaps),
             usize::saturating_add,
         );
-        let deficit = requested.saturating_sub(capacity);
-        let shares: u64 = slots
-            .iter()
-            .map(|slot| slot.shrink * slot.length as u64)
-            .sum();
-        if deficit > 0 && shares > 0 {
-            let mut remainder = 0u64;
-            for slot in slots.iter_mut().filter(|slot| slot.shrink > 0) {
-                let weight = slot.shrink * slot.length as u64;
-                let numerator = deficit as u64 * weight + remainder;
-                remainder = numerator % shares;
-                let room = slot.length.saturating_sub(slot.floor);
-                slot.length -= usize::try_from(numerator / shares)
-                    .unwrap_or(usize::MAX)
-                    .min(room);
-            }
+        if requested > capacity {
+            shrink_slots(&mut slots, requested - capacity);
         }
-        let mut free = slots
+        let free = slots
             .iter()
             .fold(capacity, |n, slot| n.saturating_sub(slot.length));
-        let gaps = children.len().saturating_sub(1);
         let gap = usize::from(self.gap).min(free / gaps.max(1));
-        free -= gap * gaps;
-        // Freeze capped panes before distributing the rest. Otherwise a cap
-        // late in the row would benefit only the siblings that follow it.
-        let mut weight: u64 = slots.iter().map(|slot| slot.weight).sum();
-        while weight > 0 && free > 0 {
-            let before = weight;
-            for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
-                let remaining = slot.cap - slot.length;
-                if remaining <= (free as u64 * slot.weight / weight) as usize {
-                    free -= remaining;
-                    weight -= slot.weight;
-                    slot.length = slot.cap;
-                    slot.weight = 0;
-                }
-            }
-            if weight == before {
-                break;
-            }
-        }
-        // Preserve the original rounding order for unconstrained layouts.
-        let mut remainder = 0;
-        let constrained = slots
+        grow_slots(&mut slots, free - gap * gaps);
+        // Justification uses the space left after growing, shrinking and
+        // reducing the requested gaps.
+        let occupied = slots
             .iter()
-            .any(|slot| slot.weight > 0 && slot.cap != usize::MAX);
-        for slot in slots.iter_mut().filter(|slot| slot.weight != 0) {
-            let numerator = free as u64 * slot.weight + remainder;
-            let extra = (numerator / weight) as usize;
-            slot.length += extra;
-            if constrained {
-                // Bound rounding to one extra cell per pane to respect every cap.
-                remainder = numerator % weight;
-            } else {
-                free -= extra;
-                weight -= slot.weight;
+            .map(|slot| slot.length)
+            .fold(gap.saturating_mul(gaps), usize::saturating_add);
+        let leftover = capacity.saturating_sub(occupied);
+        let (start, extra) = match self.main {
+            Justify::Start => (0, 0),
+            Justify::Center => (leftover / 2, 0),
+            Justify::End => (leftover, 0),
+            Justify::SpaceBetween if gaps > 0 => (0, leftover / gaps),
+            Justify::SpaceBetween => (0, 0),
+            Justify::SpaceAround => {
+                let slice = leftover / slots.len().max(1);
+                (slice / 2, slice)
             }
-        }
-        CachedLayout {
-            capacity,
-            intrinsic,
-            gap,
-            lengths: slots.into_iter().map(|slot| slot.length).collect(),
-        }
+        };
+        let mut used = start;
+        slots
+            .into_iter()
+            .map(|slot| {
+                let length = slot.length.min(capacity - used);
+                let offset = used;
+                used = (used + length)
+                    .saturating_add(gap)
+                    .saturating_add(extra)
+                    .min(capacity);
+                Placement { offset, length }
+            })
+            .collect()
     }
 }

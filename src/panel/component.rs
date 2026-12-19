@@ -85,6 +85,10 @@ pub trait Component: Any + Send + Sync {
     fn captures_key(&self, _key: &KeyEvent) -> bool {
         false
     }
+    /// Receive the full height in rows before painting. A scrolling parent
+    /// can clip the visible area while the control keeps its own viewport.
+    fn set_allocated_height(&mut self, _height: usize) {}
+
     fn render(&mut self, frame: &mut Frame<'_>, cx: &ComponentContext<'_>);
     fn event(&mut self, _event: &Event, _cx: &ComponentContext<'_>) -> Dispatch {
         Dispatch::Ignored
@@ -127,11 +131,17 @@ impl Mounted {
         self.control.captures_key(key)
     }
 
-    pub(super) fn render(&mut self, frame: &mut Frame<'_>, cx: ComponentContext<'_>) {
+    pub(super) fn render(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cx: ComponentContext<'_>,
+        allocated_height: usize,
+    ) {
         self.area = cx.area;
         self.content_offset = cx.content_offset;
         self.style = cx.style;
         self.highlight = cx.highlight;
+        self.control.set_allocated_height(allocated_height);
         self.control.render(frame, &cx);
     }
 

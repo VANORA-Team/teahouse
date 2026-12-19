@@ -1,6 +1,8 @@
 //! Styled row assembly and measured wrapping shared by the Markdown entry points.
 
+use super::mapping::is_printable_ascii;
 use super::*;
+use unicode_segmentation::GraphemeCursor;
 
 /// How a run corresponds to the normalized input. Transformed text (an escaped
 /// character or a formula, for example) names the whole source construct.
@@ -8,6 +10,7 @@ use super::*;
 pub(super) struct Origin {
     pub range: Option<Range<usize>>,
     pub exact: bool,
+    track_join_source: bool,
 }
 
 impl Origin {
@@ -22,6 +25,7 @@ impl Origin {
         Self {
             range: source,
             exact: self.exact,
+            track_join_source: self.track_join_source,
         }
     }
 }
@@ -54,7 +58,7 @@ impl Run {
 #[derive(Default)]
 pub(super) struct Rows {
     pub lines: Vec<Row>,
-    sources: Option<Vec<(SourceRow, Option<String>)>>,
+    sources: Option<Vec<(SourceRow, Option<WrapJoin>)>>,
     wrap: Vec<bool>,
     pub current: Range<usize>,
     pub literal: bool,
@@ -76,7 +80,7 @@ impl Rows {
         self.push_row(row, has_newline, None);
     }
 
-    fn push_row(&mut self, row: Row, has_newline: bool, join: Option<String>) {
+    fn push_row(&mut self, row: Row, has_newline: bool, join: Option<WrapJoin>) {
         if let Some(last) = self.lines.last_mut().filter(|_| !self.terminated) {
             last.extend(row);
             if let Some(sources) = &mut self.sources {
@@ -142,6 +146,7 @@ impl Rows {
         options: MarkdownOptions,
         width: usize,
         separate_decorations: bool,
+        mut join_sources: Option<&mut JoinSources>,
     ) -> Rendered {
         let mut result = Rendered::default();
         let mut sources = self.sources.into_iter().flatten();
@@ -155,10 +160,22 @@ impl Rows {
                         map.wrapped |= join.is_some();
                         (map, join)
                     });
-                    result.push_row(text, row.spans, source, separate_decorations);
+                    result.push_row(
+                        text,
+                        row.spans,
+                        source,
+                        separate_decorations,
+                        join_sources.as_deref_mut(),
+                    );
                 }
             } else {
-                result.push_row(text, runs, source, separate_decorations);
+                result.push_row(
+                    text,
+                    runs,
+                    source,
+                    separate_decorations,
+                    join_sources.as_deref_mut(),
+                );
             }
         }
         result
@@ -227,6 +244,7 @@ impl Styled {
         let range = context.source.offset_of(source);
         let origin = Origin {
             exact: range.is_some() && text == source,
+            track_join_source: context.source.track_join_sources,
             range,
         };
         self.append(Run {
@@ -259,6 +277,7 @@ impl Styled {
             origin: Origin {
                 range: source.offset_of(text),
                 exact: true,
+                track_join_source: source.track_join_sources,
             },
             link: None,
             copy: true,
@@ -390,6 +409,121 @@ fn inline_style(flags: u16, palette: &MarkdownStyle) -> Style {
     cell
 }
 
+fn ascii_boundary(left: &str, right: &str) -> bool {
+    matches!(left.as_bytes().last(), Some(b' '..=b'~'))
+        && matches!(right.as_bytes().first(), Some(b' '..=b'~'))
+}
+
+fn can_share_grapheme(left: &Run, right: &Run) -> bool {
+    left.copy == right.copy && !ascii_boundary(&left.content, &right.content)
+}
+
+/// Inline syntax can leave pieces of a grapheme in different runs. Join those
+/// pieces before measuring columns or breaking lines. Decorations are separate
+/// so an initial combining mark cannot attach to a list marker or table rail.
+pub(super) fn assemble_graphemes(runs: Row) -> Row {
+    if !runs
+        .windows(2)
+        .any(|pair| can_share_grapheme(&pair[0], &pair[1]))
+    {
+        return runs;
+    }
+    let mut assembled = Vec::with_capacity(runs.len());
+    let mut runs = runs.into_iter();
+    while let Some(first) = runs.next() {
+        let following = runs.as_slice();
+        let count = std::iter::once(&first)
+            .chain(following)
+            .zip(following)
+            .take_while(|(left, right)| can_share_grapheme(left, right))
+            .count();
+        if count == 0 {
+            assembled.push(first);
+        } else {
+            let text: String = std::iter::once(&first)
+                .chain(&following[..count])
+                .map(|run| run.content.as_str())
+                .collect();
+            assemble_group(&mut assembled, first, runs.by_ref().take(count), &text);
+        }
+    }
+    assembled
+}
+
+fn assemble_group(
+    output: &mut Row,
+    mut run: Run,
+    mut following: impl Iterator<Item = Run>,
+    text: &str,
+) {
+    let mut run_start = 0;
+    let mut run_end = run.content.len();
+    let mut used = 0;
+    for (head, grapheme) in text.grapheme_indices(true) {
+        let tail = head + grapheme.len();
+        if tail < run_end {
+            continue;
+        }
+        if tail == run_end {
+            output.push(if used == 0 {
+                run
+            } else {
+                run.fragment(used..run.content.len())
+            });
+        } else {
+            if run_start + used < head {
+                output.push(run.fragment(used..head - run_start));
+            }
+            // One painted grapheme has one style and link, taken from its first
+            // fragment. Its source covers every contributing fragment.
+            let style = run.style;
+            let link = run.link.take();
+            let copy = run.copy;
+            let mut track_join_source = run.origin.track_join_source;
+            let mut source = run
+                .origin
+                .fragment(head - run_start..run.content.len())
+                .range;
+            while run_end < tail {
+                run = following
+                    .next()
+                    .expect("the grapheme continues in another run");
+                run_start = run_end;
+                run_end += run.content.len();
+                track_join_source |= run.origin.track_join_source;
+                if let Some(part) = run.origin.fragment(0..tail.min(run_end) - run_start).range {
+                    source = Some(match source {
+                        Some(range) => range.start.min(part.start)..range.end.max(part.end),
+                        None => part,
+                    });
+                }
+            }
+            output.push(Run {
+                content: grapheme.to_owned(),
+                origin: Origin {
+                    range: source,
+                    exact: false,
+                    track_join_source,
+                },
+                style,
+                link,
+                copy,
+            });
+            if tail < run_end {
+                used = tail - run_start;
+                continue;
+            }
+        }
+        let Some(next) = following.next() else {
+            break;
+        };
+        run = next;
+        run_start = run_end;
+        run_end += run.content.len();
+        used = 0;
+    }
+}
+
 /// A glyph borrows one complete grapheme from a run. Its byte range lets a
 /// wrapped row retain the run's source mapping without copying the full run.
 #[derive(Clone)]
@@ -456,16 +590,80 @@ pub(super) fn row_spans(glyphs: Vec<Glyph<'_>>) -> Row {
     rows
 }
 
-fn trim_row(mut row: Vec<Glyph<'_>>) -> (Vec<Glyph<'_>>, String) {
+#[derive(Default)]
+pub(super) struct WrapJoin {
+    text: String,
+    // These glyphs still name normalized bytes. Part of a painted tab can
+    // share an original range with the spaces omitted at this wrap.
+    origins: Vec<SourceSpan>,
+}
+
+impl WrapJoin {
+    fn extend(&mut self, glyphs: &[Glyph<'_>]) {
+        let mut origins = RowMapping {
+            columns: std::mem::take(&mut self.origins),
+            join: None,
+        };
+        for glyph in glyphs.iter().filter(|glyph| glyph.run.copy) {
+            let start = self.text.len();
+            self.text.push_str(glyph.text);
+            if glyph.run.origin.track_join_source
+                && let Some(source) = glyph.run.origin.fragment(glyph.range.clone()).range
+            {
+                let columns = origins.columns.last().map_or(0, |span| span.columns.end);
+                origins.push(SourceSpan::grapheme(
+                    columns..columns + glyph.width(),
+                    source,
+                    start..self.text.len(),
+                    true,
+                ));
+            }
+        }
+        self.origins = origins.columns;
+    }
+
+    fn finish(
+        self,
+        input: &MarkdownText<'_>,
+        row: usize,
+        joins: Option<&mut JoinSources>,
+    ) -> String {
+        if let Some(joins) = joins
+            && !self.origins.is_empty()
+            && self
+                .origins
+                .iter()
+                .map(|span| span.bytes.len())
+                .sum::<usize>()
+                == self.text.len()
+        {
+            let origins = if input.edits.as_ref().is_some_and(Vec::is_empty) {
+                self.origins
+            } else {
+                let normalized = RowMapping {
+                    columns: self.origins,
+                    join: None,
+                };
+                let mut original = RowMapping::default();
+                for mut span in normalized.glyphs() {
+                    span.source = input.original_range(span.source);
+                    original.push(span);
+                }
+                original.columns
+            };
+            joins.push((row, origins));
+        }
+        self.text
+    }
+}
+
+fn trim_row(mut row: Vec<Glyph<'_>>) -> (Vec<Glyph<'_>>, WrapJoin) {
     let end = row
         .iter()
         .rposition(|g| !g.whitespace())
         .map_or(0, |i| i + 1);
-    let removed = row[end..]
-        .iter()
-        .filter(|g| g.run.copy)
-        .map(|g| g.text)
-        .collect();
+    let mut removed = WrapJoin::default();
+    removed.extend(&row[end..]);
     row.truncate(end);
     (row, removed)
 }
@@ -482,7 +680,7 @@ fn carry_style(style: Style) -> Style {
 pub(super) struct WrappedRow {
     pub carried: Style,
     pub spans: Row,
-    pub join: Option<String>,
+    pub join: Option<WrapJoin>,
 }
 
 fn wrap_line(glyphs: Vec<Glyph<'_>>, width: usize) -> Vec<WrappedRow> {
@@ -503,7 +701,7 @@ fn wrap_line(glyphs: Vec<Glyph<'_>>, width: usize) -> Vec<WrappedRow> {
     let flush = |rows: &mut Vec<WrappedRow>,
                  current: &mut Vec<Glyph<'_>>,
                  start,
-                 join: &mut Option<String>| {
+                 join: &mut Option<WrapJoin>| {
         let (row, removed) = trim_row(std::mem::take(current));
         rows.push(WrappedRow {
             carried: start,
@@ -544,7 +742,7 @@ fn wrap_line(glyphs: Vec<Glyph<'_>>, width: usize) -> Vec<WrappedRow> {
             flush(&mut rows, &mut current, start, &mut join);
             if whitespace {
                 if let Some(join) = &mut join {
-                    join.extend(token.iter().filter(|g| g.run.copy).map(|g| g.text));
+                    join.extend(token);
                 }
                 styled_empty = token.iter().any(Glyph::emits);
                 for glyph in token {
@@ -570,6 +768,11 @@ fn wrap_line(glyphs: Vec<Glyph<'_>>, width: usize) -> Vec<WrappedRow> {
 }
 
 pub(super) fn wrap_styled(spans: Row, width: usize) -> Vec<WrappedRow> {
+    wrap_assembled(assemble_graphemes(spans), width)
+}
+
+/// Wrap runs that have already been assembled for measurement.
+pub(super) fn wrap_assembled(spans: Row, width: usize) -> Vec<WrappedRow> {
     let width = width.max(1);
     if spans
         .iter()
@@ -653,6 +856,7 @@ pub(super) fn fence_row(
                 origin: Origin {
                     exact: origin.is_some(),
                     range: origin,
+                    track_join_source: false,
                 },
                 link: None,
                 copy: !decoration,
@@ -690,9 +894,7 @@ impl RowMapping {
     ) -> usize {
         // Text in ordinary terminal prose is usually printable ASCII. It
         // needs no grapheme segmentation or per-cell normalization lookup.
-        if text.edits.as_ref().is_some_and(Vec::is_empty)
-            && super::mapping::is_printable_ascii(&run.content)
-        {
+        if text.edits.as_ref().is_some_and(Vec::is_empty) && is_printable_ascii(&run.content) {
             let origin = run.origin.range.as_ref().unwrap_or(fallback);
             let len = run.content.len();
             self.push(SourceSpan::ascii(
@@ -750,15 +952,17 @@ impl Rendered {
         &mut self,
         text: &MarkdownText<'_>,
         runs: Row,
-        source: Option<(SourceRow, Option<String>)>,
+        source: Option<(SourceRow, Option<WrapJoin>)>,
         separate_decorations: bool,
+        join_sources: Option<&mut JoinSources>,
     ) {
+        let runs = assemble_graphemes(runs);
         let row = self.lines.len();
         let mut line: Vec<Span<'static>> = Vec::new();
         let mut mapped = source.map(|(source, join)| {
             let mapping = RowMapping {
                 columns: Vec::with_capacity(runs.len().min(2)),
-                join,
+                join: join.map(|join| join.finish(text, row, join_sources)),
             };
             (source, mapping)
         });
@@ -777,7 +981,7 @@ impl Rendered {
                 column = mapping.push_run(text, &run, &source.source, column, byte);
                 byte += run.content.len();
             } else if last_link.is_some_and(|last| index <= last) {
-                column += if super::mapping::is_printable_ascii(&run.content) {
+                column += if is_printable_ascii(&run.content) {
                     run.content.len()
                 } else {
                     run.content.graphemes(true).map(grapheme_width).sum()
@@ -798,16 +1002,19 @@ impl Rendered {
                     });
                 }
             }
-            let same_decoration = !separate_decorations || last_copy == Some(run.copy);
-            if let Some(last) = line
-                .last_mut()
-                .filter(|span| span.style == run.style && same_decoration)
-            {
-                last.content.to_mut().push_str(&run.content);
-            } else {
-                line.push(Span::styled(run.content, run.style));
+            if let Some(last) = line.last_mut().filter(|span| span.style == run.style) {
+                if last_copy == Some(run.copy) {
+                    last.content.to_mut().push_str(&run.content);
+                    continue;
+                }
+                if !separate_decorations && append_at_boundary(last.content.to_mut(), &run.content)
+                {
+                    last_copy = Some(run.copy);
+                    continue;
+                }
             }
             last_copy = Some(run.copy);
+            line.push(Span::styled(run.content, run.style));
         }
         self.lines.push(Line::from(line));
         if let Some((source, mapping)) = mapped {
@@ -815,6 +1022,22 @@ impl Rendered {
             self.mappings.push(mapping);
         }
     }
+}
+
+/// Coalesce decoration and text spans of the same style only when doing so
+/// preserves the boundaries used for wrapping and source mappings.
+fn append_at_boundary(left: &mut String, right: &str) -> bool {
+    if ascii_boundary(left, right) {
+        left.push_str(right);
+        return true;
+    }
+    let boundary = left.len();
+    left.push_str(right);
+    if GraphemeCursor::new(boundary, left.len(), true).is_boundary(left, 0) == Ok(true) {
+        return true;
+    }
+    left.truncate(boundary);
+    false
 }
 
 pub(super) fn attach_hyperlinks(rows: &mut [Line<'static>], links: &[Link]) {

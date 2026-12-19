@@ -12,7 +12,7 @@ use super::*;
 
 /// Appends the rows of `source` from line `first_line` on, and reports how many lines from
 /// `first_line` were rendered when `stop_at_cut` ended the render at a cut: the end of a blank
-/// line outside a fence, or the end of a line inside a fence no diagram can replace.
+/// line with a complete successor, or the end of a line inside a fence no diagram can replace.
 pub(super) fn append_layout(
     rows: &mut Rows,
     source: &MarkdownSource<'_>,
@@ -34,7 +34,9 @@ pub(super) fn append_layout(
         rows.current = source.source_range(index, index);
         rows.literal = layout.fence.is_some();
         rows.wrap_current = false;
-        if index + 1 == lines.len() && line.is_empty() && ends_with_newline {
+        if index + 1 == lines.len() && line.is_empty() {
+            // Splitting on newlines leaves an empty entry after the last terminator or
+            // for an empty input. A real blank code line has its own terminator.
             break;
         }
         let has_newline = index + 1 < lines.len();
@@ -215,14 +217,10 @@ pub(super) fn append_layout(
             }
             for line_index in index..=end_index {
                 rows.current = source.source_range(line_index, line_index);
-                let content = strip_inline_html_comments(lines[line_index]);
-                if content.trim().is_empty() {
-                    continue;
+                let row = render_literal_html(lines[line_index], source.text);
+                if !row.is_empty() {
+                    rows.push(row, line_index + 1 < lines.len());
                 }
-                let line_has_newline = line_index + 1 < lines.len();
-                let mut row = Styled::default();
-                row.plain_source(content.trim_end(), source.text);
-                rows.push(row.spans, line_has_newline);
             }
             index = end_index + 1;
             continue;
@@ -338,19 +336,23 @@ pub(super) fn append_layout(
                 INLINE_TEXT,
                 &MarkdownInlineContext::layout(layout, source),
             );
-            let rendered = wrap_styled(rendered.spans, content_width)
-                .into_iter()
-                .map(|wrapped| {
-                    let mut row = Styled::follow(wrapped.carried);
-                    row.decoration(Style::default(), &prefix);
-                    row.extend_spans(wrapped.spans);
-                    WrappedRow {
-                        carried: wrapped.carried,
-                        spans: row.spans,
-                        join: wrapped.join,
-                    }
-                })
-                .collect::<Vec<_>>();
+            let rendered = wrap_optional(
+                rendered.spans,
+                content_width,
+                options.wrap || options.list_wrap,
+            )
+            .into_iter()
+            .map(|wrapped| {
+                let mut row = Styled::follow(wrapped.carried);
+                row.decoration(Style::default(), &prefix);
+                row.extend_spans(wrapped.spans);
+                WrappedRow {
+                    carried: wrapped.carried,
+                    spans: row.spans,
+                    join: wrapped.join,
+                }
+            })
+            .collect::<Vec<_>>();
             rows.push_wrapped_rows(rendered, has_newline);
             index += 1;
             continue;
@@ -394,9 +396,9 @@ pub(super) fn append_layout(
             last_was_paragraph = false;
             if has_newline {
                 rows.newline();
-                if stop_at_cut {
-                    // Every branch above consumed its whole construct, so this blank line is the
-                    // end of a block: the rows so far stay valid however the text continues.
+                if stop_at_cut && index + 2 < lines.len() {
+                    // A table with an empty header can start here if the next line
+                    // becomes a delimiter. Wait until that line has a terminator.
                     return Some(index + 1 - first_line);
                 }
             }
@@ -536,20 +538,21 @@ fn is_markdown_html_block_start(line: &str) -> bool {
     )
 }
 
-fn strip_inline_html_comments(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(start) = rest.find("<!--") {
-        output.push_str(&rest[..start]);
-        if let Some(end) = rest[start + 4..].find("-->") {
-            rest = &rest[start + 4 + end + 3..];
-        } else {
+fn render_literal_html(mut rest: &str, source: &MarkdownText<'_>) -> Row {
+    let mut row = Styled::default();
+    // Keep each side of a comment as an original slice so selection can map
+    // the visible HTML back to its source bytes.
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        row.plain_source(before, source);
+        let Some((_, tail)) = comment.split_once("-->") else {
             rest = "";
             break;
-        }
+        };
+        rest = tail;
     }
-    output.push_str(rest);
-    output
+    row.plain_source(rest.trim_end(), source);
+    row.trim_end();
+    row.spans
 }
 
 pub(super) fn parse_markdown_quote_line(line: &str) -> Option<(usize, &str)> {

@@ -100,7 +100,11 @@ pub(super) fn parse_markdown_table<'a>(
     Some((MarkdownTable { header, rows, raw }, index - start))
 }
 
-/// The painted width of a row's runs.
+fn render_cell(cell: &str, context: &MarkdownInlineContext<'_>) -> Row {
+    assemble_graphemes(render_inline(cell, INLINE_TEXT, context).spans)
+}
+
+/// The painted width of a row's assembled runs.
 fn runs_width(spans: &[Run]) -> usize {
     spans.iter().map(|span| display_width(&span.content)).sum()
 }
@@ -176,14 +180,14 @@ pub(super) fn render_markdown_table(
     let rendered_header = table
         .header
         .iter()
-        .map(|cell| render_inline(cell, INLINE_TEXT, context).spans)
+        .map(|cell| render_cell(cell, context))
         .collect::<Vec<_>>();
     let rendered_rows = table
         .rows
         .iter()
         .map(|row| {
             row.iter()
-                .map(|cell| render_inline(cell, INLINE_TEXT, context).spans)
+                .map(|cell| render_cell(cell, context))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -308,7 +312,7 @@ pub(super) fn render_markdown_table(
     let mut header_cells = rendered_header
         .into_iter()
         .enumerate()
-        .map(|(index, cell)| wrap_styled(cell, column_widths[index]))
+        .map(|(index, cell)| wrap_assembled(cell, column_widths[index]))
         .collect::<Vec<_>>();
     let header_lines = header_cells.iter().map(Vec::len).max().unwrap_or(1);
     let mut carried = Style::default();
@@ -366,7 +370,7 @@ pub(super) fn render_markdown_table(
         let mut cells = row
             .into_iter()
             .enumerate()
-            .map(|(index, cell)| wrap_styled(cell, column_widths[index]))
+            .map(|(index, cell)| wrap_assembled(cell, column_widths[index]))
             .collect::<Vec<_>>();
         let row_lines = cells.iter().map(Vec::len).max().unwrap_or(1);
         let mut carried = Style::default();
@@ -433,11 +437,7 @@ fn render_separators(
     let columns = table.header.len();
     let rows: Vec<Vec<Row>> = std::iter::once(&table.header)
         .chain(table.rows.iter())
-        .map(|row| {
-            row.iter()
-                .map(|cell| render_inline(cell, INLINE_TEXT, context).spans)
-                .collect()
-        })
+        .map(|row| row.iter().map(|cell| render_cell(cell, context)).collect())
         .collect();
     let mut widths: Vec<usize> = (0..columns)
         .map(|col| {

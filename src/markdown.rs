@@ -26,6 +26,9 @@ use engine::*;
 
 type Row = Vec<Run>;
 
+/// The source of omitted whitespace indexed by the following row.
+pub(crate) type JoinSources = Vec<(usize, Vec<SourceSpan>)>;
+
 /// The styles a rendered document uses. Every field defaults to a modifier, so
 /// a document reads without color on a monochrome terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,12 +290,23 @@ impl<'a> MarkdownRenderer<'a> {
         let text = MarkdownText::normalize(text, false);
         let source = MarkdownSource::new(&text, state, self);
         let (rows, used_lines) = source.append_rows(0, state, width, stop_at_cut);
+        let used_lines = used_lines.map(|used| {
+            let cut = source.starts[used];
+            // Escape sequences at the cut belong to the unconsumed suffix.
+            used + text
+                .removed_newlines
+                .iter()
+                .take_while(|(offset, _)| *offset < cut)
+                .map(|&(_, count)| count)
+                .sum::<usize>()
+        });
         let ends_with_newline = rows.terminated;
         let rendered = rows.finish(
             &text,
             self.options,
             width.max(1),
             self.extensions.separate_decoration_spans(),
+            None,
         );
         StatefulRows {
             lines: rendered.lines,
@@ -375,6 +389,9 @@ impl<'a> MarkdownInlineContext<'a> {
 pub struct MarkdownText<'a> {
     normalized: Cow<'a, str>,
     edits: Option<Vec<NormalizationEdit>>,
+    track_join_sources: bool,
+    // Row-only rendering needs the original line count, without a byte map.
+    removed_newlines: Vec<(usize, usize)>,
 }
 
 struct NormalizationEdit {
@@ -387,8 +404,15 @@ impl<'a> MarkdownText<'a> {
         Self::normalize(text, true)
     }
 
+    pub(crate) fn for_document(text: &'a str) -> Self {
+        let mut text = Self::new(text);
+        text.track_join_sources = true;
+        text
+    }
+
     fn normalize(text: &'a str, track_source: bool) -> Self {
         let mut edits = track_source.then(Vec::new);
+        let mut removed_newlines = Vec::new();
         let normalized = if text.chars().any(|c| c != '\n' && c.is_control()) {
             let mut plain = String::with_capacity(text.len());
             let mut offset = 0;
@@ -414,6 +438,14 @@ impl<'a> MarkdownText<'a> {
                         normalized: start..plain.len(),
                         original: offset..offset + consumed,
                     });
+                } else if ch == '\x1b' {
+                    let count = rest.as_bytes()[..consumed]
+                        .iter()
+                        .filter(|&&byte| byte == b'\n')
+                        .count();
+                    if count > 0 {
+                        removed_newlines.push((start, count));
+                    }
                 }
                 offset += consumed;
             }
@@ -421,7 +453,12 @@ impl<'a> MarkdownText<'a> {
         } else {
             Cow::Borrowed(text)
         };
-        Self { normalized, edits }
+        Self {
+            normalized,
+            edits,
+            track_join_sources: false,
+            removed_newlines,
+        }
     }
 
     fn offset_of(&self, slice: &str) -> Option<Range<usize>> {
@@ -510,7 +547,7 @@ impl<'a> MarkdownSource<'a> {
         self.text.original_range(start..end.max(start))
     }
 
-    /// The original UTF-8 byte offset of a source line or the end of the input.
+    /// The original UTF-8 byte offset of a prepared (normalized) line or the end of the input.
     pub fn byte_at_line(&self, line: usize) -> usize {
         let offset = self
             .starts
@@ -525,7 +562,7 @@ impl<'a> MarkdownSource<'a> {
         self.definitions_changed
     }
 
-    /// Render from a source line, optionally stopping at the first stable cut.
+    /// Render from a prepared (normalized) line, optionally stopping at the first stable cut.
     pub fn render(
         &self,
         first_line: usize,
@@ -533,9 +570,20 @@ impl<'a> MarkdownSource<'a> {
         width: usize,
         stop_at_cut: bool,
     ) -> MarkdownChunk {
+        self.render_with_join_sources(first_line, state, width, stop_at_cut, None)
+    }
+
+    pub(crate) fn render_with_join_sources(
+        &self,
+        first_line: usize,
+        state: &mut MarkdownState,
+        width: usize,
+        stop_at_cut: bool,
+        joins: Option<&mut JoinSources>,
+    ) -> MarkdownChunk {
         let (rows, used_lines) = self.append_rows(first_line, state, width, stop_at_cut);
         let ends_with_newline = rows.terminated;
-        let rendered = rows.finish(self.text, self.renderer.options, width.max(1), false);
+        let rendered = rows.finish(self.text, self.renderer.options, width.max(1), false, joins);
         MarkdownChunk {
             rendered,
             used_lines,
@@ -673,6 +721,7 @@ impl Rendered {
 #[derive(Debug)]
 pub struct MarkdownChunk {
     pub rendered: Rendered,
+    /// Number of prepared (normalized) lines through a cut, or `None` at the end of the input.
     pub used_lines: Option<usize>,
     pub ends_with_newline: bool,
 }
@@ -683,6 +732,7 @@ pub struct StatefulRows {
     pub lines: Vec<Line<'static>>,
     /// Link regions measured in display cells of these rows.
     pub links: Vec<Link>,
+    /// Number of original source lines through a cut, or `None` at the end of the input.
     pub used_lines: Option<usize>,
     pub ends_with_newline: bool,
     pub definitions_changed: bool,

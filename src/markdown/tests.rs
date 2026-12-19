@@ -157,11 +157,13 @@ fn table_links_keep_their_hit_regions() {
     assert_eq!(multiple.link_at(0, 12), None);
 
     let clipped = render(
-        "| [abcdef](https://example.com) | z |\n| --- | --- |\n| x | y |\n",
+        "| 🇺<!--x-->🇸[docs](https://example.com) | z |\n| --- | --- |\n| x | y |\n",
         8,
         &style,
     );
-    assert_eq!(clipped.lines[0].to_string(), "abcd │ z");
+    assert_eq!(clipped.lines[0].to_string(), "🇺🇸do │ z");
+    assert_eq!(clipped.link_at(0, 1), None, "the flag is outside the link");
+    assert_eq!(clipped.link_at(0, 2), Some("https://example.com"));
     assert_eq!(clipped.link_at(0, 3), Some("https://example.com"));
     assert_eq!(clipped.link_at(0, 4), None, "the clipped label ends here");
 
@@ -316,11 +318,15 @@ fn row_only_rendering_can_keep_a_list_marker_separate_from_text() {
         extensions: &KeepDecorations,
         ..MarkdownRenderer::new(&style, MarkdownOptions::default(), &Plain)
     };
-    let rows = renderer.render_rows("- \u{301}topic", 20, &mut MarkdownState::default(), false);
+    let source = "- \u{301}topic";
+    let rows = renderer.render_rows(source, 20, &mut MarkdownState::default(), false);
+    let mapped = renderer.render(source, 20);
     let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
-    crate::paint::paint_text_line(&mut buffer, 0, &rows.lines[0]);
-    assert_eq!(buffer[(1, 0)].symbol(), " ");
-    assert_eq!(buffer[(2, 0)].symbol(), "t");
+    for row in [&rows.lines[0], &mapped.lines[0]] {
+        crate::paint::paint_text_line(&mut buffer, 0, row);
+        assert_eq!(buffer[(1, 0)].symbol(), " ");
+        assert_eq!(buffer[(2, 0)].symbol(), "t");
+    }
 }
 
 #[test]
@@ -333,6 +339,36 @@ fn list_items_wrap_under_their_marker_and_code_stays_whole() {
         rows("```\nlet x = 1; let y = 2;\n```", 8),
         ["let x = 1; let y = 2;"]
     );
+
+    let logical = ["• alpha beta", "  gamma delta"];
+    let wrapped = ["• alpha", "  beta", "  gamma", "  delta"];
+    for (wrap, list_wrap, expected) in [
+        (false, false, logical.as_slice()),
+        (true, false, wrapped.as_slice()),
+        (false, true, wrapped.as_slice()),
+    ] {
+        let options = MarkdownOptions {
+            wrap,
+            list_wrap,
+            ..MarkdownOptions::default()
+        };
+        let rendered = render_with_options(
+            "- alpha beta\n  gamma delta",
+            8,
+            &MarkdownStyle::default(),
+            &Plain,
+            options,
+        );
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected,
+            "wrap={wrap}, list_wrap={list_wrap}"
+        );
+    }
 }
 
 #[test]
@@ -499,6 +535,24 @@ fn mapped_rows_keep_source_columns_and_copy_after_wrapping() {
 }
 
 #[test]
+fn a_source_selection_copies_the_visible_content_of_literal_html() {
+    for (source, original) in [
+        ("<div>hello</div>", "hello"),
+        (
+            "<div><!--before-->hel<!--middle-->lo</div>  ",
+            "hel<!--middle-->lo",
+        ),
+    ] {
+        let mut document = crate::Document::new();
+        document.push_markdown(source);
+        let mut selection = crate::Selection::from_document(&mut document, 0, 5, 20).unwrap();
+        assert!(selection.extend_in_document(&mut document, 0, 10, 20));
+        assert_eq!(selection.text(&mut document, 20), "hello", "{source}");
+        assert_eq!(selection.source(&mut document, 20), original, "{source}");
+    }
+}
+
+#[test]
 fn a_streamed_document_renders_like_the_whole_text() {
     let style = MarkdownStyle::default();
     let source = "# Title\n\nA paragraph with a [link](https://example.com).\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\nafter\n";
@@ -649,34 +703,71 @@ fn a_later_definition_asks_for_the_earlier_rows_again() {
 #[test]
 fn a_fence_open_across_segments_keeps_its_code_rows() {
     let style = MarkdownStyle::default();
-    let mut state = MarkdownState::default();
-    let rest = "```rust\nlet x = 1;\nlet y = 2;\n```\n\nafter\n";
-    let mut rows: Vec<String> = Vec::new();
-    let mut lines: Vec<&str> = rest.split_inclusive('\n').collect();
-    loop {
-        let segment: String = lines.concat();
-        let rendered = render_stateful(
-            &segment,
-            40,
-            &style,
-            &Plain,
-            MarkdownOptions::default(),
-            &mut state,
-            true,
-        );
-        rows.extend(rendered.lines.iter().map(ToString::to_string));
-        match rendered.used_lines {
-            Some(used) => {
-                lines.drain(..used);
-            }
-            None => break,
+    for (source, expected) in [
+        (
+            "```rust\nlet x = 1;\nlet y = 2;\n```\n\nafter\n",
+            ["let x = 1;", "let y = 2;", "", "after"].as_slice(),
+        ),
+        ("```rs\nx\n", ["x"].as_slice()),
+        ("```rs\nx\n\n", ["x", ""].as_slice()),
+    ] {
+        let mut state = MarkdownState::default();
+        let mut rows: Vec<String> = Vec::new();
+        let mut rest = source;
+        loop {
+            let rendered = render_stateful(
+                rest,
+                40,
+                &style,
+                &Plain,
+                MarkdownOptions::default(),
+                &mut state,
+                true,
+            );
+            rows.extend(rendered.lines.iter().map(ToString::to_string));
+            let Some(used) = rendered.used_lines else {
+                break;
+            };
+            let consumed: usize = rest.split_inclusive('\n').take(used).map(str::len).sum();
+            rest = &rest[consumed..];
         }
+        assert_eq!(rows, expected, "streaming {source:?}");
     }
-    assert_eq!(
-        rows,
-        ["let x = 1;", "let y = 2;", "", "after"],
-        "the opening fence takes no row and the close settles before the paragraph"
-    );
+}
+
+#[test]
+fn stateful_cuts_count_original_lines_even_when_osc_removes_newlines() {
+    let style = MarkdownStyle::default();
+    let options = MarkdownOptions::default();
+    let start = "```rs\nfirst\n";
+    let middle = "\x1b]title\nmore\x07second\n";
+    let source = format!("{start}{middle}```\nafter\n");
+    let mut rest = source.as_str();
+    let mut state = MarkdownState::default();
+    for (expected, physical_lines) in [("first", 2), ("second", 2)] {
+        let cut = render_stateful(rest, 40, &style, &Plain, options, &mut state, true);
+        assert_eq!(cut.lines[0].to_string(), expected);
+        assert_eq!(cut.used_lines, Some(physical_lines), "after {expected}");
+        let consumed: usize = rest
+            .split_inclusive('\n')
+            .take(physical_lines)
+            .map(str::len)
+            .sum();
+        rest = &rest[consumed..];
+    }
+    let tail = render_stateful(rest, 40, &style, &Plain, options, &mut state, true);
+    assert_eq!(tail.lines[0].to_string(), "after");
+    assert!(!state.fence_open());
+
+    let mut state = MarkdownState::default();
+    let renderer = MarkdownRenderer::new(&style, options, &Plain);
+    let text = MarkdownText::new(&source);
+    let prepared = MarkdownSource::new(&text, &mut state, renderer);
+    let first = prepared.render(0, &mut state, 40, true).used_lines.unwrap();
+    let second = prepared.render(first, &mut state, 40, true);
+    assert_eq!(second.rendered.lines[0].to_string(), "second");
+    assert_eq!(second.used_lines, Some(1));
+    assert_eq!(prepared.byte_at_line(first + 1), start.len() + middle.len());
 }
 
 #[test]
@@ -745,6 +836,33 @@ fn hyperlinks_wrap_only_the_label_and_keep_its_columns() {
     assert_eq!(painted.links, linked.links);
     assert_eq!(painted.into_protocol_rows().lines, protocol);
 
+    let source = "🇺<!--x-->🇸[docs](https://example.com)";
+    let unwrapped = MarkdownOptions {
+        wrap: false,
+        ..options
+    };
+    let joined = render_with_options(source, 80, &style, &Plain, unwrapped);
+    assert_eq!(joined.lines[0].to_string(), "🇺🇸docs");
+    assert_eq!(joined.links[0].columns, 2..6);
+    assert_eq!(joined.copy_row(0, 1..2).as_deref(), Some("🇺🇸"));
+    assert_eq!(joined.copy_row(0, 2..6).as_deref(), Some("docs"));
+    let glyph = joined.mappings[0].glyph_at(1).unwrap();
+    assert_eq!(&source[glyph.source], "🇺<!--x-->🇸");
+    let expected = format!("🇺🇸{open}docs{close}");
+    assert_eq!(joined.protocol_lines()[0].to_string(), expected);
+    let row_only = render_stateful(
+        source,
+        80,
+        &style,
+        &Plain,
+        unwrapped,
+        &mut MarkdownState::default(),
+        false,
+    );
+    assert_eq!(row_only.links, joined.links);
+    assert_eq!(row_only.into_protocol_rows().lines[0].to_string(), expected);
+    assert_eq!(rows(source, 2), ["🇺🇸", "do", "cs"]);
+
     let unsafe_url = render_with_options(
         "see [docs](javascript:alert) now",
         80,
@@ -769,7 +887,7 @@ fn a_boxed_table_draws_edges_and_rules() {
         table: TableStyle::Box,
         ..MarkdownOptions::default()
     };
-    let source = "| a | b |\n| --- | --- |\n| 1 | 2 |\n";
+    let source = "| 🇺<!--x-->🇸 | b |\n| --- | --- |\n| 1 | 2 |\n";
     let rendered = render_with_options(source, 40, &style, &Plain, options);
     assert_eq!(
         rendered
@@ -778,15 +896,15 @@ fn a_boxed_table_draws_edges_and_rules() {
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
         [
-            "┌───┬───┐",
-            "│ a │ b │",
-            "├───┼───┤",
-            "│ 1 │ 2 │",
-            "└───┴───┘"
+            "┌────┬───┐",
+            "│ 🇺🇸 │ b │",
+            "├────┼───┤",
+            "│ 1  │ 2 │",
+            "└────┴───┘"
         ]
     );
     // The default keeps the lighter separator row.
-    assert_eq!(rows(source, 40), ["a │ b", "1 │ 2"]);
+    assert_eq!(rows(source, 40), ["🇺🇸 │ b", "1  │ 2"]);
 }
 
 #[test]

@@ -128,10 +128,11 @@ let first = render_stateful(
 // reference definitions change.
 ```
 
-`render_stateful` stops at the first cut (the end of a blank line, or a code
-row inside a fence) and reports the lines it used; `MarkdownState` carries the
-open fence and the reference definitions into the next segment, so a stream
-parses once instead of again on every frame.
+`render_stateful` can stop at a stable cut, such as a completed paragraph or
+a code row inside a fence. A trailing blank line stays provisional while the
+next line can still become a table delimiter. The result counts consumed lines
+in the original input, and `MarkdownState` carries the open fence and reference
+definitions into the next segment.
 
 ```sh
 cargo run --locked --example markdown
@@ -339,10 +340,11 @@ let status = Widget::reactive(move || {
 - `Completion::new(items)` lists candidates for an input. Enter and Tab submit
   the selected one as `PanelEvent::Submitted`, the arrows and page keys move the
   selection and the list keeps it in view, and a click selects a row. While it
-  has candidates it takes Tab before the panel's focus cycle. `filter(query)`
-  keeps the labels that contain the query without case and leaves the selection
-  on the same candidate while it still matches, so a host can drive it straight
-  from an input; a host that ranks matches itself reorders `set_items` instead.
+  has candidates it takes plain Tab before the panel's focus cycle. Shift+Tab
+  moves focus backward. `filter(query)` keeps the labels that contain the query
+  without case and preserves the selected candidate while it still matches.
+  `set_items` clears the query and keeps the selected candidate by id if it
+  remains in the list.
 - `VirtualList::new(len, source)` requests `VirtualItem`s by index and width.
   Supply a line per display row. The list retains the top index and line as
   its scroll anchor. Call `set_len` for tail changes, `invalidate_item` after

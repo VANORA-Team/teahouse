@@ -637,6 +637,31 @@ fn horizontal_wrap_measures_children_at_their_allocated_widths() {
     let screen = paint(&mut panel, 10, 1);
     assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "b");
     assert_eq!(screen.backend().buffer()[(5, 0)].symbol(), "d");
+
+    // A fixed-width child wraps into the space its preceding sibling leaves.
+    let mut clipped = Panel::new(Widget::scroll(
+        "scroll",
+        Widget::row(vec![
+            Widget::text("123").length(3),
+            Widget::text("ab cd").length(5).wrap(),
+        ]),
+    ));
+    let first = paint(&mut clipped, 5, 1);
+    assert_eq!(first.backend().buffer()[(3, 0)].symbol(), "a");
+    assert_eq!(first.backend().buffer()[(4, 0)].symbol(), "b");
+    clipped.dispatch(&key(KeyCode::PageDown));
+    let next = paint(&mut clipped, 5, 1);
+    assert_eq!(next.backend().buffer()[(3, 0)].symbol(), "c");
+    assert_eq!(next.backend().buffer()[(4, 0)].symbol(), "d");
+
+    paint(&mut clipped, 3, 1);
+    clipped.dispatch(&key(KeyCode::PageDown));
+    let screen = paint(&mut clipped, 3, 1);
+    assert_eq!(
+        screen.backend().buffer()[(0, 0)].symbol(),
+        "1",
+        "a fully clipped child adds no scroll rows"
+    );
 }
 
 #[test]
@@ -863,30 +888,35 @@ fn custom_layout_measures_and_reveals_nested_scroll_content() {
 // and leaves the others clipped in order as before.
 #[test]
 fn shrunk_children_share_the_shortfall_and_keep_their_minimum() {
-    for (shrink, columns) in [
-        (0, [Some(0), Some(6), None]),
-        (1, [Some(0), Some(4), Some(7)]),
+    // Each child specifies its preferred length, minimum and shrink weight.
+    for (width, sizes, expected) in [
+        (10, [(6, 0, 0), (6, 0, 0), (6, 0, 0)], "aaaaaabbbb"),
+        (10, [(6, 0, 1), (6, 0, 1), (6, 0, 1)], "aaaabbbccc"),
+        // The fixed third child must keep its two cells when a minimum binds.
+        (10, [(6, 6, 1), (6, 0, 1), (2, 0, 0)], "aaaaaabbcc"),
+        (10, [(6, 5, 1), (6, 0, 1), (2, 0, 0)], "aaaaabbbcc"),
+        // If the shrinkable panes run out of room, the rest is clipped in order.
+        (10, [(6, 6, 1), (6, 3, 1), (2, 0, 0)], "aaaaaabbbc"),
+        // Meeting a minimum exactly must preserve the existing rounding.
+        (2, [(1, 1, 1), (1, 0, 1), (2, 0, 1)], "ac"),
     ] {
-        let child = |text: &'static str| Widget::text(text).length(6).shrink(shrink);
-        let mut panel = Panel::new(Widget::row(vec![child("a"), child("b"), child("c")]));
-        let screen = paint(&mut panel, 10, 1);
-        let buffer = screen.backend().buffer();
-        for (symbol, column) in ["a", "b", "c"].into_iter().zip(columns) {
-            let Some(column) = column else {
-                continue;
-            };
-            assert_eq!(buffer[(column, 0)].symbol(), symbol, "shrink {shrink}");
-        }
+        let children = ["aaaaaa", "bbbbbb", "cccccc"]
+            .into_iter()
+            .zip(sizes)
+            .map(|(text, (length, minimum, shrink))| {
+                Widget::text(text)
+                    .length(length)
+                    .min_width(minimum)
+                    .shrink(shrink)
+            })
+            .collect();
+        let mut panel = Panel::new(Widget::row(children));
+        let screen = paint(&mut panel, width, 1);
+        let row: String = (0..width)
+            .map(|column| screen.backend().buffer()[(column, 0)].symbol())
+            .collect();
+        assert_eq!(row, expected, "width {width}, sizes {sizes:?}");
     }
-
-    // A minimum holds even when the shortfall would cut further.
-    let mut floor = Panel::new(Widget::row(vec![
-        Widget::text("a").length(6).shrink(1).min_width(5),
-        Widget::text("b").length(6).shrink(1),
-    ]));
-    let screen = paint(&mut floor, 8, 1);
-    assert_eq!(screen.backend().buffer()[(0, 0)].symbol(), "a");
-    assert_eq!(screen.backend().buffer()[(5, 0)].symbol(), "b");
 }
 
 // Fixed children leave space over, and justify decides where it goes.
@@ -936,6 +966,26 @@ fn wrapped_text_reserves_its_rows_and_breaks_wide_words() {
     let wide = paint(&mut panel, 20, 6);
     assert_eq!(wide.backend().buffer()[(0, 0)].symbol(), "o");
     assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "X");
+
+    // A finite custom placement also measures its column before allocating
+    // children. Its reserved rows must follow width changes at the same height.
+    let mut placed = Panel::new(Widget::custom_layout(
+        vec![Widget::column(vec![
+            Widget::text("one two").wrap(),
+            Widget::input("after", "K"),
+        ])],
+        |cx| vec![LayoutRect::new(0, 0, cx.width, cx.height.unwrap())],
+    ));
+    let wide = paint(&mut placed, 8, 4);
+    assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "K");
+    let narrow = paint(&mut placed, 4, 4);
+    let buffer = narrow.backend().buffer();
+    for (column, symbol) in ["t", "w", "o"].into_iter().enumerate() {
+        assert_eq!(buffer[(column as u16, 1)].symbol(), symbol);
+    }
+    assert_eq!(buffer[(0, 2)].symbol(), "K");
+    let wide = paint(&mut placed, 8, 4);
+    assert_eq!(wide.backend().buffer()[(0, 1)].symbol(), "K");
 
     // Wide characters keep their two columns and never straddle the edge.
     let mut wide_table = Panel::new(Widget::scroll(

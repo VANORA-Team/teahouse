@@ -17,56 +17,73 @@ use unicode_width::UnicodeWidthStr;
 /// and a control string such as DCS runs to its terminator. An unterminated sequence at the end of
 /// a streamed chunk is `None`: callers drop it rather than painting its payload.
 pub fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.first() != Some(&0x1b) {
-        return None;
-    }
-    match *bytes.get(1)? {
-        // CSI: parameter bytes, then intermediate bytes, then one final byte.
-        b'[' => {
-            let mut index = 2;
-            while let Some(byte) = bytes.get(index).copied() {
-                if (0x40..=0x7e).contains(&byte) {
-                    return Some(index + 1);
-                }
-                if !(0x20..=0x3f).contains(&byte) {
-                    return None;
-                }
-                index += 1;
-            }
-            None
+    let bytes = text.as_bytes().strip_prefix(b"\x1b")?;
+    let mut sequence = EscapeSequence::Start;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match sequence.advance(byte) {
+            EscapeStep::More(next) => sequence = next,
+            EscapeStep::Complete => return Some(index + 2),
+            EscapeStep::Invalid => return None,
         }
-        // OSC also ends at BEL; the other control strings end at ST only.
-        b']' => string_sequence_len(bytes, true),
-        b'P' | b'X' | b'^' | b'_' => string_sequence_len(bytes, false),
-        // Any other escape: intermediates, then one final byte.
-        _ => {
-            let mut index = 1;
-            while let Some(byte) = bytes.get(index).copied() {
-                if (0x20..=0x2f).contains(&byte) {
-                    index += 1;
-                    continue;
-                }
-                return (0x30..=0x7e).contains(&byte).then_some(index + 1);
-            }
-            None
-        }
-    }
-}
-
-/// The length of a control string (OSC, DCS, SOS, PM or APC) that ends with ST.
-fn string_sequence_len(bytes: &[u8], bel_terminates: bool) -> Option<usize> {
-    let mut index = 2;
-    while index < bytes.len() {
-        if bel_terminates && bytes[index] == 0x07 {
-            return Some(index + 1);
-        }
-        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-            return Some(index + 2);
-        }
-        index += 1;
     }
     None
+}
+
+/// Enough of an unfinished escape to continue at the next chunk without storing its payload.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EscapeSequence {
+    Start,
+    Intermediate,
+    Csi,
+    String {
+        bel_terminates: bool,
+        after_escape: bool,
+    },
+}
+
+pub(crate) enum EscapeStep {
+    More(EscapeSequence),
+    Complete,
+    Invalid,
+}
+
+impl EscapeSequence {
+    pub(crate) fn advance(self, byte: u8) -> EscapeStep {
+        use EscapeStep::{Complete, Invalid, More};
+        match self {
+            Self::Start => match byte {
+                b'[' => More(Self::Csi),
+                b']' | b'P' | b'X' | b'^' | b'_' => More(Self::String {
+                    bel_terminates: byte == b']',
+                    after_escape: false,
+                }),
+                _ => Self::Intermediate.advance(byte),
+            },
+            Self::Intermediate => match byte {
+                0x20..=0x2f => More(Self::Intermediate),
+                0x30..=0x7e => Complete,
+                _ => Invalid,
+            },
+            Self::Csi => match byte {
+                0x20..=0x3f => More(Self::Csi),
+                0x40..=0x7e => Complete,
+                _ => Invalid,
+            },
+            Self::String {
+                bel_terminates,
+                after_escape,
+            } => {
+                if (bel_terminates && byte == 0x07) || (after_escape && byte == b'\\') {
+                    Complete
+                } else {
+                    More(Self::String {
+                        bel_terminates,
+                        after_escape: byte == 0x1b,
+                    })
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -196,6 +196,7 @@ impl OverlayStack {
     /// Route terminal input once. Plain Esc dismisses the top interactive layer
     /// and returns [`Dispatch::Handled`]. With only passive overlays the base
     /// handles Esc normally. A modal also consumes otherwise ignored input.
+    /// A popover consumes pointer events routed to it, including over blank cells.
     pub fn route(&mut self, event: &Event) -> Dispatch {
         let result = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -235,12 +236,16 @@ impl OverlayStack {
                             }))
                 });
                 let (id, panel) = match target {
-                    Some(layer) => (layer.id, &mut layer.panel),
-                    None => (OverlayId(0), &mut self.base),
+                    Some(layer) => (Some(layer.id), &mut layer.panel),
+                    None => (None, &mut self.base),
                 };
-                let result = panel.route(event);
+                let result = match panel.route(event) {
+                    Dispatch::Ignored if id.is_some() => Dispatch::Handled,
+                    result => result,
+                };
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    self.capture = (result != Dispatch::Ignored).then_some(id);
+                    self.capture =
+                        (result != Dispatch::Ignored).then_some(id.unwrap_or(OverlayId(0)));
                 }
                 result
             }
@@ -461,6 +466,15 @@ mod tests {
         assert!(
             matches!(stack.route(&click(3,2)), Dispatch::Event(PanelEvent::Selected {id,index:1,..}) if id == "base")
         );
+
+        stack.push(
+            Panel::new(Widget::text("Details")),
+            Overlay::Popover(anchor),
+            5,
+            2,
+        );
+        draw(&mut stack, Rect::new(3, 1, 10, 6));
+        assert_eq!(stack.route(&click(8, 5)), Dispatch::Handled);
     }
 
     #[test]

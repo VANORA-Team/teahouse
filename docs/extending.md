@@ -38,12 +38,13 @@ impl Component for Gauge {
 let spec = Widget::component("gauge", Gauge { value: 3 }).grow(1);
 ```
 
-Four methods besides `render` and `event` change how the panel treats a control:
+The panel calls these methods to lay out, update, and route input to a control.
 
 | Method | Use it for |
 | --- | --- |
 | `measure(width)` | Reserving the rows the control will paint, so a scroll region places what follows correctly. `Widget::rows_for` does the same from the application side. |
-| `captures_key(key)` | Taking a key before the panel's Tab navigation. `Completion` takes Tab while it has candidates. |
+| `set_allocated_height(height)` | Receiving the full height before drawing when the control has its own viewport. |
+| `captures_key(key)` | Taking a key before the panel's Tab navigation. `Completion` takes plain Tab while it has candidates. |
 | `mounted(wake)` | Keeping a `ComponentWake` to request a frame or a re-measure from a worker. |
 | `update(next)` | Adopting new configuration when the parent rebuilds with the same id and type. |
 
@@ -119,7 +120,7 @@ OSC 8 links to those rows for a protocol-aware painter.
 
 `MarkdownState` carries parser state across pieces. `render_stateful` can stop
 at a stable cut, such as a completed paragraph boundary or a code row inside a
-plain fence. `StatefulRows::used_lines` reports how many source lines were
+plain fence. `StatefulRows::used_lines` reports how many original source lines were
 consumed, with `None` indicating that rendering reached the end of the input.
 Prepare a `MarkdownSource` once when walking repeated cuts within one input.
 If the reference environment changes, `definitions_changed` tells the host to
