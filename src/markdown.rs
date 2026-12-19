@@ -343,13 +343,13 @@ fn collect_definitions(source: &[(usize, &str)]) -> HashMap<String, String> {
 /// again on every frame. The state holds what a later piece needs from the
 /// earlier ones: the reference definitions, and a fence a piece ended inside
 /// of.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MarkdownState {
     definitions: HashMap<String, String>,
     fence: Option<StreamFence>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StreamFence {
     character: char,
     length: usize,
@@ -470,7 +470,13 @@ pub fn render_stateful(
         prepared.push_str(line);
         prepared.push('\n');
     }
-    let rendered = render_with_options(&prepared, width, style, fences, options);
+    // A carried fence already drew its opening row in the segment that began
+    // it, so the continuation delegates everything except that row.
+    let continued = Continued {
+        fences,
+        skip: carried.is_some(),
+    };
+    let rendered = render_with_options(&prepared, width, style, &continued, options);
     StatefulRows {
         lines: rendered.lines,
         used_lines: (cut < lines.len()).then_some(cut),
@@ -494,6 +500,35 @@ impl MarkdownState {
     /// Whether a fence is open at the end of the rendered text.
     pub fn fence_open(&self) -> bool {
         self.fence.is_some()
+    }
+}
+
+/// A fence renderer that leaves out the opening row of a fence a previous
+/// segment already opened.
+struct Continued<'a> {
+    fences: &'a dyn FenceRenderer,
+    skip: bool,
+}
+
+impl FenceRenderer for Continued<'_> {
+    fn render(&self, language: &str, source: &[&str], width: usize) -> Option<Vec<Line<'static>>> {
+        self.fences.render(language, source, width)
+    }
+
+    fn open(&self, language: &str) -> Option<Line<'static>> {
+        if self.skip {
+            None
+        } else {
+            self.fences.open(language)
+        }
+    }
+
+    fn close(&self) -> Option<Line<'static>> {
+        self.fences.close()
+    }
+
+    fn code(&self, language: &str, line: &str) -> Option<Line<'static>> {
+        self.fences.code(language, line)
     }
 }
 
@@ -1693,6 +1728,69 @@ mod tests {
 
     // A definition that arrives after a link changes what the earlier rows
     // mean, so the state reports it and the caller re-renders from the start.
+    // The segment that continues a fence must not draw its opening row twice.
+    #[test]
+    fn a_continued_fence_draws_its_opening_row_once() {
+        struct Framed;
+
+        impl FenceRenderer for Framed {
+            fn render(&self, _: &str, _: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
+                None
+            }
+
+            fn open(&self, language: &str) -> Option<Line<'static>> {
+                Some(Line::raw(format!("open {language}")))
+            }
+
+            fn close(&self) -> Option<Line<'static>> {
+                Some(Line::raw("close"))
+            }
+
+            fn code(&self, _: &str, line: &str) -> Option<Line<'static>> {
+                Some(Line::raw(format!("code {line}")))
+            }
+        }
+
+        let style = MarkdownStyle::default();
+        let mut state = MarkdownState::default();
+        let first = render_stateful(
+            "```rust\nlet x = 1;\n",
+            40,
+            &style,
+            &Framed,
+            MarkdownOptions::default(),
+            &mut state,
+            true,
+        );
+        assert_eq!(
+            first
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["open rust", "code let x = 1;"]
+        );
+
+        let second = render_stateful(
+            "let y = 2;\n```\n",
+            40,
+            &style,
+            &Framed,
+            MarkdownOptions::default(),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            second
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["code let y = 2;", "close"],
+            "the continuation adds no second opening row"
+        );
+    }
+
     #[test]
     fn a_later_definition_asks_for_the_earlier_rows_again() {
         let style = MarkdownStyle::default();
