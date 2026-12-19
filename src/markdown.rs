@@ -314,6 +314,158 @@ fn collect_definitions(source: &[(usize, &str)]) -> HashMap<String, String> {
     definitions
 }
 
+/// What carries between the segments of one streamed document.
+///
+/// A transcript renders its text in pieces: the rows before the first cut do
+/// not depend on the text after it, so a long document parses once instead of
+/// again on every frame. The state holds what a later piece needs from the
+/// earlier ones: the reference definitions, and a fence a piece ended inside
+/// of.
+#[derive(Clone, Debug, Default)]
+pub struct MarkdownState {
+    definitions: HashMap<String, String>,
+    fence: Option<StreamFence>,
+}
+
+#[derive(Clone, Debug)]
+struct StreamFence {
+    character: char,
+    length: usize,
+    language: String,
+}
+
+/// One segment's rows and how much of it they cover.
+#[derive(Debug)]
+pub struct StatefulRows {
+    pub lines: Vec<Line<'static>>,
+    /// How many input lines the rows cover when a cut ended the segment, or
+    /// `None` when it rendered the rest of the input.
+    pub used_lines: Option<usize>,
+    pub ends_with_newline: bool,
+    /// Whether this segment added reference definitions. A caller that already
+    /// painted earlier rows re-renders from the start when this is true,
+    /// because a link before the definition may now resolve.
+    pub definitions_changed: bool,
+}
+
+/// Render one segment of a streamed document, stopping at the first cut.
+///
+/// A cut is the end of a blank line outside a fence, or the end of a line
+/// inside a fence: the rows before it do not depend on the text that follows,
+/// so the next call continues from `state` after the lines this one used. The
+/// reference definitions a segment holds join `state`, which is what lets a
+/// link in a later segment resolve against one written earlier.
+pub fn render_stateful(
+    text: &str,
+    width: u16,
+    style: &MarkdownStyle,
+    fences: &dyn FenceRenderer,
+    options: MarkdownOptions,
+    state: &mut MarkdownState,
+    stop_at_cut: bool,
+) -> StatefulRows {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        lines.push(line);
+        starts.push(offset);
+        offset += chunk.len();
+    }
+    let mut scanned = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in &lines {
+        scanned.push((offset, *line));
+        offset += line.len() + 1;
+    }
+    let mut definitions_changed = false;
+    for (id, url) in collect_definitions(&scanned) {
+        if state.definitions.get(&id) != Some(&url) {
+            definitions_changed = true;
+        }
+        state.definitions.insert(id, url);
+    }
+    let ends_with_newline = text.ends_with('\n');
+
+    // Find the first cut and the fence the segment ends inside of. The fence
+    // this call continues is the one the state carried in, not the one it
+    // leaves behind.
+    let carried = state.fence.clone();
+    let mut fence = carried.clone();
+    let mut cut = lines.len();
+    if stop_at_cut {
+        for (index, line) in lines.iter().enumerate() {
+            match &fence {
+                Some(open) => {
+                    if is_stream_closing(line, open) {
+                        fence = None;
+                    } else {
+                        cut = index + 1;
+                        break;
+                    }
+                }
+                None => {
+                    if line.trim().is_empty() {
+                        cut = index + 1;
+                        break;
+                    }
+                    if let Some(open) = opening_fence(line) {
+                        fence = Some(StreamFence {
+                            character: open.character,
+                            length: open.length,
+                            language: line
+                                .trim_start()
+                                .trim_start_matches(open.character)
+                                .trim()
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // The fence the rendered prefix ends inside of is what the next segment
+    // continues: the scan leaves it open when the cut lands on a code row.
+    state.fence = fence;
+
+    // Rebuild the text the renderer sees: the destinations this state carries,
+    // then the fence a previous piece left open, then the segment's lines.
+    let mut prepared = String::new();
+    for (id, url) in &state.definitions {
+        prepared.push_str(&format!("[{id}]: {url}\n"));
+    }
+    if let Some(open) = &carried {
+        prepared.push_str(&format!(
+            "{}{}\n",
+            open.character.to_string().repeat(open.length),
+            open.language
+        ));
+    }
+    for line in lines.iter().take(cut) {
+        prepared.push_str(line);
+        prepared.push('\n');
+    }
+    let rendered = render_with_options(&prepared, width, style, fences, options);
+    StatefulRows {
+        lines: rendered.lines,
+        used_lines: (cut < lines.len()).then_some(cut),
+        ends_with_newline,
+        definitions_changed,
+    }
+}
+
+fn is_stream_closing(line: &str, fence: &StreamFence) -> bool {
+    let trimmed = line.trim();
+    let length = trimmed
+        .chars()
+        .take_while(|c| *c == fence.character)
+        .count();
+    length >= fence.length && trimmed.chars().all(|c| c == fence.character)
+}
+
 /// Render `text` with `fences`, keeping each row's source range.
 ///
 /// A reference link resolves against the definitions in this same text, which
@@ -1355,6 +1507,154 @@ mod tests {
         );
         // A block wrapped into three rows copies once, in its own source bytes.
         assert_eq!(rendered.source_of(2..5, source), "- alpha beta gamma\n");
+    }
+
+    #[test]
+    fn a_streamed_document_renders_like_the_whole_text() {
+        let style = MarkdownStyle::default();
+        let source = "# Title\n\nA paragraph with a [link](https://example.com).\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\nafter\n";
+        let whole: Vec<String> =
+            render_with_options(source, 40, &style, &Plain, MarkdownOptions::default())
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+
+        let mut state = MarkdownState::default();
+        let mut rows = Vec::new();
+        let mut first = 0;
+        let mut consumed = 0;
+        loop {
+            let rest: String = source
+                .split_inclusive('\n')
+                .skip(first)
+                .collect::<Vec<_>>()
+                .join("");
+            let rendered = render_stateful(
+                &rest,
+                40,
+                &style,
+                &Plain,
+                MarkdownOptions::default(),
+                &mut state,
+                true,
+            );
+            rows.extend(rendered.lines.iter().map(ToString::to_string));
+            match rendered.used_lines {
+                Some(used) => {
+                    first += used;
+                    consumed += used;
+                }
+                None => break,
+            }
+            assert!(consumed <= source.lines().count());
+        }
+        assert_eq!(rows, whole);
+    }
+
+    // A definition that arrives after a link changes what the earlier rows
+    // mean, so the state reports it and the caller re-renders from the start.
+    #[test]
+    fn a_later_definition_asks_for_the_earlier_rows_again() {
+        let style = MarkdownStyle::default();
+        let mut state = MarkdownState::default();
+        let first = render_stateful(
+            "See [the docs][docs] now\n\n",
+            40,
+            &style,
+            &Plain,
+            MarkdownOptions::default(),
+            &mut state,
+            true,
+        );
+        assert!(!first.definitions_changed);
+        assert_eq!(first.lines[0].to_string(), "See [the docs][docs] now");
+
+        let second = render_stateful(
+            "[docs]: https://example.com\n",
+            40,
+            &style,
+            &Plain,
+            MarkdownOptions::default(),
+            &mut state,
+            false,
+        );
+        assert!(second.definitions_changed, "the earlier rows are stale now");
+        assert!(second.lines.is_empty(), "a definition takes no row");
+
+        let again = render_stateful(
+            "See [the docs][docs] now\n\n",
+            40,
+            &style,
+            &Plain,
+            MarkdownOptions::default(),
+            &mut state,
+            true,
+        );
+        assert_eq!(again.lines[0].to_string(), "See the docs now");
+    }
+
+    #[test]
+    fn a_fence_open_across_segments_keeps_its_code_rows() {
+        let style = MarkdownStyle::default();
+        let mut state = MarkdownState::default();
+        let rest = "```rust\nlet x = 1;\nlet y = 2;\n```\n\nafter\n";
+        let mut rows: Vec<String> = Vec::new();
+        let mut lines: Vec<&str> = rest.split_inclusive('\n').collect();
+        loop {
+            let segment: String = lines.concat();
+            let rendered = render_stateful(
+                &segment,
+                40,
+                &style,
+                &Plain,
+                MarkdownOptions::default(),
+                &mut state,
+                true,
+            );
+            rows.extend(rendered.lines.iter().map(ToString::to_string));
+            match rendered.used_lines {
+                Some(used) => {
+                    lines.drain(..used);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            rows,
+            ["let x = 1;", "let y = 2;", "", "after"],
+            "the opening fence takes no row and the close settles before the paragraph"
+        );
+    }
+
+    #[test]
+    fn a_definition_carries_to_the_segment_that_links_it() {
+        let style = MarkdownStyle::default();
+        let mut state = MarkdownState::default();
+        let first = render_stateful(
+            "[docs]: https://example.com\n",
+            40,
+            &style,
+            &Plain,
+            MarkdownOptions::default(),
+            &mut state,
+            false,
+        );
+        assert!(first.lines.is_empty(), "a definition takes no row");
+        let second = render_stateful(
+            "See [the docs][docs] now\n",
+            40,
+            &style,
+            &Plain,
+            MarkdownOptions::default(),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            second.lines[0].to_string(),
+            "See the docs now",
+            "the later segment resolves the earlier definition"
+        );
     }
 
     #[test]
