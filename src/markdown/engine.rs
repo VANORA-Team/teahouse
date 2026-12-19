@@ -54,8 +54,7 @@ impl Run {
 #[derive(Default)]
 pub(super) struct Rows {
     pub lines: Vec<Row>,
-    maps: Vec<SourceRow>,
-    joins: Vec<Option<String>>,
+    sources: Option<Vec<(SourceRow, Option<String>)>>,
     wrap: Vec<bool>,
     pub current: Range<usize>,
     pub literal: bool,
@@ -65,9 +64,10 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub fn new(spacing: bool) -> Self {
+    pub fn new(spacing: bool, track_source: bool) -> Self {
         Self {
             spacing,
+            sources: track_source.then(Vec::new),
             ..Self::default()
         }
     }
@@ -79,16 +79,22 @@ impl Rows {
     fn push_row(&mut self, row: Row, has_newline: bool, join: Option<String>) {
         if let Some(last) = self.lines.last_mut().filter(|_| !self.terminated) {
             last.extend(row);
-            let map = self.maps.last_mut().expect("an open row has a map");
-            map.source.end = map.source.end.max(self.current.end);
+            if let Some(sources) = &mut self.sources {
+                let (map, _) = sources.last_mut().expect("an open row has a map");
+                map.source.end = map.source.end.max(self.current.end);
+            }
         } else {
             self.lines.push(row);
-            self.maps.push(SourceRow {
-                source: self.current.clone(),
-                wrapped: join.is_some(),
-                literal: self.literal,
-            });
-            self.joins.push(join);
+            if let Some(sources) = &mut self.sources {
+                sources.push((
+                    SourceRow {
+                        source: self.current.clone(),
+                        wrapped: join.is_some(),
+                        literal: self.literal,
+                    },
+                    join,
+                ));
+            }
             self.wrap.push(self.wrap_current);
         }
         self.terminated = has_newline;
@@ -111,12 +117,16 @@ impl Rows {
     pub fn newline(&mut self) {
         if self.terminated || self.lines.is_empty() {
             self.lines.push(Vec::new());
-            self.maps.push(SourceRow {
-                source: self.current.clone(),
-                wrapped: false,
-                literal: false,
-            });
-            self.joins.push(None);
+            if let Some(sources) = &mut self.sources {
+                sources.push((
+                    SourceRow {
+                        source: self.current.clone(),
+                        wrapped: false,
+                        literal: false,
+                    },
+                    None,
+                ));
+            }
             self.wrap.push(false);
         }
         self.terminated = true;
@@ -131,29 +141,24 @@ impl Rows {
         text: &MarkdownText<'_>,
         options: MarkdownOptions,
         width: usize,
+        separate_decorations: bool,
     ) -> Rendered {
         let mut result = Rendered::default();
-        for (((runs, map), join), wrap) in self
-            .lines
-            .into_iter()
-            .zip(self.maps)
-            .zip(self.joins)
-            .zip(self.wrap)
-        {
-            let rows = if wrap && options.wrap {
-                wrap_styled(runs, width)
+        let mut sources = self.sources.into_iter().flatten();
+        for (runs, wrap) in self.lines.into_iter().zip(self.wrap) {
+            let mut source = sources.next();
+            if wrap && options.wrap {
+                for (index, row) in wrap_styled(runs, width).into_iter().enumerate() {
+                    let source = source.as_mut().map(|(map, join)| {
+                        let join = if index == 0 { join.take() } else { row.join };
+                        let mut map = map.clone();
+                        map.wrapped |= join.is_some();
+                        (map, join)
+                    });
+                    result.push_row(text, row.spans, source, separate_decorations);
+                }
             } else {
-                vec![WrappedRow {
-                    carried: Style::default(),
-                    spans: runs,
-                    join: None,
-                }]
-            };
-            for (index, row) in rows.into_iter().enumerate() {
-                let join = if index == 0 { join.clone() } else { row.join };
-                let mut map = map.clone();
-                map.wrapped |= join.is_some();
-                result.push_mapped(text, row.spans, map, join);
+                result.push_row(text, runs, source, separate_decorations);
             }
         }
         result
@@ -161,6 +166,10 @@ impl Rows {
 }
 
 pub(super) fn push_inline_rows(rows: &mut Rows, spans: Row, has_newline: bool) {
+    if spans.iter().all(|span| !span.content.contains('\n')) {
+        rows.push(spans, has_newline);
+        return;
+    }
     let mut parts: Vec<Row> = vec![Vec::new()];
     for span in spans {
         let mut start = 0;
@@ -215,9 +224,10 @@ impl Styled {
         source: &str,
         context: &MarkdownInlineContext<'_>,
     ) {
+        let range = context.source.offset_of(source);
         let origin = Origin {
-            range: context.source.offset_of(source),
-            exact: text == source,
+            exact: range.is_some() && text == source,
+            range,
         };
         self.append(Run {
             content: text.to_owned(),
@@ -603,32 +613,42 @@ pub(super) fn fence_row(
     decoration: bool,
 ) -> Row {
     let total = line.spans.iter().map(|s| s.content.len()).sum::<usize>();
-    let code = source.filter(|(code, _)| line.to_string().ends_with(code));
+    let code = source.filter(|(code, _)| line_ends_with(&line, code));
     let prefix = code.map_or(0, |(code, _)| total.saturating_sub(code.len()));
+    let origin = code.and_then(|(code, text)| text.offset_of(code));
     let mut offset = 0;
     let mut row = Vec::new();
     for span in line.spans {
         let style = line.style.patch(span.style);
         let end = offset + span.content.len();
         let split = prefix.saturating_sub(offset).min(span.content.len());
-        if split > 0 {
+        let mut content = span.content.into_owned();
+        if split == content.len() && split > 0 {
             row.push(Run {
-                content: span.content[..split].to_owned(),
+                content,
                 style,
                 origin: Origin::default(),
                 link: None,
                 copy: false,
             });
-        }
-        if split < span.content.len() {
-            let origin = code
-                .and_then(|(code, text)| text.offset_of(code))
-                .map(|source| {
-                    source.start + offset.saturating_sub(prefix)
-                        ..source.start + end.saturating_sub(prefix)
+        } else if !content.is_empty() {
+            if split > 0 {
+                let suffix = content.split_off(split);
+                row.push(Run {
+                    content,
+                    style,
+                    origin: Origin::default(),
+                    link: None,
+                    copy: false,
                 });
+                content = suffix;
+            }
+            let origin = origin.as_ref().map(|source| {
+                source.start + offset.saturating_sub(prefix)
+                    ..source.start + end.saturating_sub(prefix)
+            });
             row.push(Run {
-                content: span.content[split..].to_owned(),
+                content,
                 style,
                 origin: Origin {
                     exact: origin.is_some(),
@@ -643,64 +663,126 @@ pub(super) fn fence_row(
     row
 }
 
+fn line_ends_with(line: &Line<'_>, suffix: &str) -> bool {
+    let mut remaining = suffix.as_bytes();
+    for span in line.spans.iter().rev() {
+        let bytes = span.content.as_bytes();
+        let count = bytes.len().min(remaining.len());
+        if !remaining.ends_with(&bytes[bytes.len() - count..]) {
+            return false;
+        }
+        remaining = &remaining[..remaining.len() - count];
+        if remaining.is_empty() {
+            return true;
+        }
+    }
+    remaining.is_empty()
+}
+
+impl RowMapping {
+    fn push_run(
+        &mut self,
+        text: &MarkdownText<'_>,
+        run: &Run,
+        fallback: &Range<usize>,
+        mut column: usize,
+        byte: usize,
+    ) -> usize {
+        // Text in ordinary terminal prose is usually printable ASCII. It
+        // needs no grapheme segmentation or per-cell normalization lookup.
+        if text.edits.as_ref().is_some_and(Vec::is_empty)
+            && super::mapping::is_printable_ascii(&run.content)
+        {
+            let origin = run.origin.range.as_ref().unwrap_or(fallback);
+            let len = run.content.len();
+            self.push(SourceSpan::ascii(
+                column..column + len,
+                origin.clone(),
+                byte..byte + len,
+                run.origin.exact && run.origin.range.is_some(),
+                run.copy,
+            ));
+            column += len;
+        } else if !run.copy
+            && run
+                .content
+                .chars()
+                .all(|ch| ('\u{2500}'..='\u{257f}').contains(&ch))
+        {
+            // Box borders are generated as runs of three-byte, one-cell
+            // glyphs and share the same source range.
+            let len = run.content.len();
+            let glyphs = len / 3;
+            self.push(SourceSpan::uniform(
+                column..column + glyphs,
+                fallback.clone(),
+                byte..byte + len,
+                glyphs,
+                false,
+                false,
+            ));
+            column += glyphs;
+        } else {
+            for (start, grapheme) in run.content.grapheme_indices(true) {
+                let width = grapheme_width(grapheme);
+                let origin = run.origin.fragment(start..start + grapheme.len());
+                let original = origin
+                    .range
+                    .map(|range| text.original_range(range))
+                    .unwrap_or_else(|| fallback.clone());
+                if width > 0 {
+                    self.push(SourceSpan::grapheme(
+                        column..column + width,
+                        original,
+                        byte + start..byte + start + grapheme.len(),
+                        run.copy,
+                    ));
+                }
+                column += width;
+            }
+        }
+        column
+    }
+}
+
 impl Rendered {
-    fn push_mapped(
+    fn push_row(
         &mut self,
         text: &MarkdownText<'_>,
         runs: Row,
-        source: SourceRow,
-        join: Option<String>,
+        source: Option<(SourceRow, Option<String>)>,
+        separate_decorations: bool,
     ) {
         let row = self.lines.len();
         let mut line: Vec<Span<'static>> = Vec::new();
-        let capacity = runs.iter().map(|run| run.content.len()).sum::<usize>();
-        let mut mapping = RowMapping {
-            columns: Vec::with_capacity(capacity),
-            join,
+        let mut mapped = source.map(|(source, join)| {
+            let mapping = RowMapping {
+                columns: Vec::with_capacity(runs.len().min(2)),
+                join,
+            };
+            (source, mapping)
+        });
+        // A row without mappings only needs columns through its last link.
+        let last_link = if mapped.is_none() {
+            runs.iter().rposition(|run| run.link.is_some())
+        } else {
+            None
         };
         let mut column = 0;
         let mut byte = 0;
-        for run in runs {
-            let start_column = column;
-            // Text in ordinary terminal prose is usually printable ASCII. It
-            // needs no grapheme segmentation or per-cell normalization lookup.
-            if text.edits.is_empty() && run.content.bytes().all(|byte| (0x20..0x7f).contains(&byte))
-            {
-                let origin = run.origin.range.as_ref().unwrap_or(&source.source);
-                for start in 0..run.content.len() {
-                    let original = if run.origin.exact && run.origin.range.is_some() {
-                        origin.start + start..origin.start + start + 1
-                    } else {
-                        origin.clone()
-                    };
-                    mapping.columns.push(SourceSpan {
-                        columns: column..column + 1,
-                        source: original,
-                        bytes: byte + start..byte + start + 1,
-                        copy: run.copy,
-                    });
-                    column += 1;
-                }
-            } else {
-                for (start, grapheme) in run.content.grapheme_indices(true) {
-                    let width = grapheme_width(grapheme);
-                    let origin = run.origin.fragment(start..start + grapheme.len());
-                    let original = origin
-                        .range
-                        .map(|range| text.original_range(range))
-                        .unwrap_or_else(|| source.source.clone());
-                    if width > 0 {
-                        mapping.columns.push(SourceSpan {
-                            columns: column..column + width,
-                            source: original,
-                            bytes: byte + start..byte + start + grapheme.len(),
-                            copy: run.copy,
-                        });
-                    }
-                    column += width;
-                }
+        let mut last_copy = None;
+        for (index, run) in runs.into_iter().enumerate() {
+            let start = column;
+            if let Some((source, mapping)) = &mut mapped {
+                column = mapping.push_run(text, &run, &source.source, column, byte);
+                byte += run.content.len();
+            } else if last_link.is_some_and(|last| index <= last) {
+                column += if super::mapping::is_printable_ascii(&run.content) {
+                    run.content.len()
+                } else {
+                    run.content.graphemes(true).map(grapheme_width).sum()
+                };
             }
-            let start = start_column;
             if let Some(url) = run.link.as_deref().filter(|_| column > start) {
                 if let Some(last) = self
                     .links
@@ -716,17 +798,22 @@ impl Rendered {
                     });
                 }
             }
-            byte += run.content.len();
-            // Combining adjacent styles does not affect the source/interaction map.
-            if let Some(last) = line.last_mut().filter(|span| span.style == run.style) {
+            let same_decoration = !separate_decorations || last_copy == Some(run.copy);
+            if let Some(last) = line
+                .last_mut()
+                .filter(|span| span.style == run.style && same_decoration)
+            {
                 last.content.to_mut().push_str(&run.content);
             } else {
                 line.push(Span::styled(run.content, run.style));
             }
+            last_copy = Some(run.copy);
         }
         self.lines.push(Line::from(line));
-        self.rows.push(source);
-        self.mappings.push(mapping);
+        if let Some((source, mapping)) = mapped {
+            self.rows.push(source);
+            self.mappings.push(mapping);
+        }
     }
 }
 

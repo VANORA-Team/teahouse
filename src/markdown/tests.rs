@@ -299,6 +299,31 @@ fn a_nested_item_keeps_its_depth_and_indents_its_continuation() {
 }
 
 #[test]
+fn row_only_rendering_can_keep_a_list_marker_separate_from_text() {
+    struct KeepDecorations;
+
+    impl MarkdownExtensions for KeepDecorations {
+        fn separate_decoration_spans(&self) -> bool {
+            true
+        }
+    }
+
+    let style = MarkdownStyle {
+        marker: Style::default(),
+        ..MarkdownStyle::default()
+    };
+    let renderer = MarkdownRenderer {
+        extensions: &KeepDecorations,
+        ..MarkdownRenderer::new(&style, MarkdownOptions::default(), &Plain)
+    };
+    let rows = renderer.render_rows("- \u{301}topic", 20, &mut MarkdownState::default(), false);
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
+    crate::paint::paint_text_line(&mut buffer, 0, &rows.lines[0]);
+    assert_eq!(buffer[(1, 0)].symbol(), " ");
+    assert_eq!(buffer[(2, 0)].symbol(), "t");
+}
+
+#[test]
 fn list_items_wrap_under_their_marker_and_code_stays_whole() {
     assert_eq!(
         rows("- alpha beta gamma", 10),
@@ -442,11 +467,7 @@ fn mapped_rows_keep_source_columns_and_copy_after_wrapping() {
     let source = "> [文档](https://example.com) echo  done";
     let rendered = render(source, 9, &MarkdownStyle::default());
     let first = &rendered.mappings[0];
-    let word = first
-        .columns
-        .iter()
-        .find(|span| span.columns.contains(&2))
-        .unwrap();
+    let word = first.glyph_at(2).unwrap();
     assert_eq!(&source[word.source.clone()], "文");
     assert_eq!(word.columns, 2..4);
     assert_eq!(rendered.link_at(0, 3), Some("https://example.com"));
@@ -460,9 +481,21 @@ fn mapped_rows_keep_source_columns_and_copy_after_wrapping() {
     }
     assert_eq!(copied, "文档 echo  done");
     let tab = render("a\tb", 20, &MarkdownStyle::default());
-    assert_eq!(tab.mappings[0].columns[1].source, 1..2);
-    assert_eq!(tab.mappings[0].columns[3].source, 1..2);
-    assert_eq!(tab.mappings[0].columns[4].source, 2..3);
+    assert_eq!(tab.mappings[0].glyph_at(1).unwrap().source, 1..2);
+    assert_eq!(tab.mappings[0].glyph_at(3).unwrap().source, 1..2);
+    assert_eq!(tab.mappings[0].glyph_at(4).unwrap().source, 2..3);
+
+    let source = "abc界👩‍💻def\\*ghi";
+    let mixed = render(source, 40, &MarkdownStyle::default());
+    for (columns, expected) in [(1..3, "bc"), (4..6, "界👩‍💻"), (8..10, "ef"), (10..13, "*gh")]
+    {
+        assert_eq!(mixed.copy_row(0, columns).as_deref(), Some(expected));
+    }
+    let map = &mixed.mappings[0];
+    assert_eq!(&source[map.glyph_at(4).unwrap().source], "界");
+    assert_eq!(&source[map.glyph_at(6).unwrap().source], "👩‍💻");
+    assert_eq!(&source[map.glyph_at(8).unwrap().source], "e");
+    assert_eq!(&source[map.glyph_at(10).unwrap().source], "\\*");
 }
 
 #[test]
@@ -679,30 +712,38 @@ fn a_definition_carries_to_the_segment_that_links_it() {
 #[test]
 fn hyperlinks_wrap_only_the_label_and_keep_its_columns() {
     let style = MarkdownStyle::default();
-    let source = "see [docs](https://example.com) now";
+    let source = "see\t[文👩‍💻](https://example.com) now";
     let plain = render(source, 80, &style);
-    let linked = render_with_options(
+    let options = MarkdownOptions {
+        hyperlinks: true,
+        ..MarkdownOptions::default()
+    };
+    let linked = render_with_options(source, 80, &style, &Plain, options);
+    let painted = render_stateful(
         source,
         80,
         &style,
         &Plain,
-        MarkdownOptions {
-            hyperlinks: true,
-            ..MarkdownOptions::default()
-        },
+        options,
+        &mut MarkdownState::default(),
+        false,
     );
     let open = "\x1b]8;;https://example.com\x1b\\";
     let close = "\x1b]8;;\x1b\\";
+    let protocol = linked.protocol_lines();
     assert_eq!(
-        linked.protocol_lines()[0].to_string(),
-        format!("see {open}docs{close} now")
+        protocol[0].to_string(),
+        format!("see   {open}文👩‍💻{close} now")
     );
     assert_eq!(
-        linked.link_at(0, 4),
+        linked.link_at(0, 6),
         Some("https://example.com"),
         "the wrapper paints no cells"
     );
-    assert_eq!(plain.lines[0].to_string(), "see docs now");
+    assert_eq!(plain.lines[0].to_string(), "see   文👩‍💻 now");
+    assert_eq!(painted.lines, linked.lines);
+    assert_eq!(painted.links, linked.links);
+    assert_eq!(painted.into_protocol_rows().lines, protocol);
 
     let unsafe_url = render_with_options(
         "see [docs](javascript:alert) now",

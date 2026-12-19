@@ -17,6 +17,8 @@ pub mod code;
 mod engine;
 mod links;
 pub use links::{find_markdown_closing_delimiter, is_escaped_markdown_position};
+mod mapping;
+pub use mapping::{RowMapping, SourceSpan};
 mod math;
 mod render;
 mod table;
@@ -220,6 +222,12 @@ pub struct ParagraphSegment<'a> {
 }
 
 pub trait MarkdownExtensions {
+    /// Keep decoration separate from neighboring text of the same style in row-only output.
+    /// This preserves grapheme boundaries for hosts that mark decorations on mapped rows.
+    fn separate_decoration_spans(&self) -> bool {
+        false
+    }
+
     fn math(&self, _source: &str, _display: bool) -> Option<String> {
         None
     }
@@ -266,6 +274,33 @@ impl<'a> MarkdownRenderer<'a> {
         let text = MarkdownText::new(text);
         let source = MarkdownSource::new(&text, &mut state, self);
         source.render(0, &mut state, width, false).rendered
+    }
+
+    /// Render styled rows and link regions without tracking the original source bytes.
+    pub fn render_rows(
+        self,
+        text: &str,
+        width: usize,
+        state: &mut MarkdownState,
+        stop_at_cut: bool,
+    ) -> StatefulRows {
+        let text = MarkdownText::normalize(text, false);
+        let source = MarkdownSource::new(&text, state, self);
+        let (rows, used_lines) = source.append_rows(0, state, width, stop_at_cut);
+        let ends_with_newline = rows.terminated;
+        let rendered = rows.finish(
+            &text,
+            self.options,
+            width.max(1),
+            self.extensions.separate_decoration_spans(),
+        );
+        StatefulRows {
+            lines: rendered.lines,
+            links: rendered.links,
+            used_lines,
+            ends_with_newline,
+            definitions_changed: source.definitions_changed(),
+        }
     }
 }
 
@@ -339,7 +374,7 @@ impl<'a> MarkdownInlineContext<'a> {
 /// the original UTF-8 bytes, including expanded tabs and CRLF line breaks.
 pub struct MarkdownText<'a> {
     normalized: Cow<'a, str>,
-    edits: Vec<NormalizationEdit>,
+    edits: Option<Vec<NormalizationEdit>>,
 }
 
 struct NormalizationEdit {
@@ -349,7 +384,11 @@ struct NormalizationEdit {
 
 impl<'a> MarkdownText<'a> {
     pub fn new(text: &'a str) -> Self {
-        let mut edits = Vec::new();
+        Self::normalize(text, true)
+    }
+
+    fn normalize(text: &'a str, track_source: bool) -> Self {
+        let mut edits = track_source.then(Vec::new);
         let normalized = if text.chars().any(|c| c != '\n' && c.is_control()) {
             let mut plain = String::with_capacity(text.len());
             let mut offset = 0;
@@ -370,10 +409,12 @@ impl<'a> MarkdownText<'a> {
                 };
                 let start = plain.len();
                 plain.push_str(replacement);
-                edits.push(NormalizationEdit {
-                    normalized: start..plain.len(),
-                    original: offset..offset + consumed,
-                });
+                if let Some(edits) = &mut edits {
+                    edits.push(NormalizationEdit {
+                        normalized: start..plain.len(),
+                        original: offset..offset + consumed,
+                    });
+                }
                 offset += consumed;
             }
             Cow::Owned(plain)
@@ -384,6 +425,7 @@ impl<'a> MarkdownText<'a> {
     }
 
     fn offset_of(&self, slice: &str) -> Option<Range<usize>> {
+        self.edits.as_ref()?;
         let start = (slice.as_ptr() as usize).checked_sub(self.normalized.as_ptr() as usize)?;
         let range = start..start.checked_add(slice.len())?;
         self.normalized
@@ -393,12 +435,13 @@ impl<'a> MarkdownText<'a> {
     }
 
     fn original_range(&self, range: Range<usize>) -> Range<usize> {
+        let edits = self.edits.as_ref().expect("source tracking is enabled");
+        if edits.is_empty() {
+            return range;
+        }
         let boundary = |offset: usize, end: bool| {
-            let index = self
-                .edits
-                .partition_point(|edit| edit.normalized.end <= offset);
-            if let Some(edit) = self
-                .edits
+            let index = edits.partition_point(|edit| edit.normalized.end <= offset);
+            if let Some(edit) = edits
                 .get(index)
                 .filter(|edit| edit.normalized.start <= offset)
             {
@@ -410,7 +453,7 @@ impl<'a> MarkdownText<'a> {
             if index == 0 {
                 offset
             } else {
-                let edit = &self.edits[index - 1];
+                let edit = &edits[index - 1];
                 edit.original.end + offset.saturating_sub(edit.normalized.end)
             }
         };
@@ -456,6 +499,9 @@ impl<'a> MarkdownSource<'a> {
     }
 
     fn source_range(&self, start: usize, end_inclusive: usize) -> Range<usize> {
+        if self.text.edits.is_none() {
+            return 0..0;
+        }
         let start = self.starts[start.min(self.starts.len() - 1)];
         let end = self
             .starts
@@ -487,7 +533,27 @@ impl<'a> MarkdownSource<'a> {
         width: usize,
         stop_at_cut: bool,
     ) -> MarkdownChunk {
-        let mut rows = Rows::new(self.renderer.options.block_spacing);
+        let (rows, used_lines) = self.append_rows(first_line, state, width, stop_at_cut);
+        let ends_with_newline = rows.terminated;
+        let rendered = rows.finish(self.text, self.renderer.options, width.max(1), false);
+        MarkdownChunk {
+            rendered,
+            used_lines,
+            ends_with_newline,
+        }
+    }
+
+    fn append_rows(
+        &self,
+        first_line: usize,
+        state: &mut MarkdownState,
+        width: usize,
+        stop_at_cut: bool,
+    ) -> (Rows, Option<usize>) {
+        let mut rows = Rows::new(
+            self.renderer.options.block_spacing,
+            self.text.edits.is_some(),
+        );
         let used_lines = render::append_layout(
             &mut rows,
             self,
@@ -512,13 +578,7 @@ impl<'a> MarkdownSource<'a> {
                     .or_insert(MarkdownReference { destination });
             }
         }
-        let ends_with_newline = rows.terminated;
-        let rendered = rows.finish(self.text, self.renderer.options, width.max(1));
-        MarkdownChunk {
-            rendered,
-            used_lines,
-            ends_with_newline,
-        }
+        (rows, used_lines)
     }
 }
 
@@ -543,25 +603,6 @@ pub struct Rendered {
     pub links: Vec<Link>,
     /// Cell-level source and copy information, in the same order as `lines`.
     pub mappings: Vec<RowMapping>,
-}
-
-/// One row's source mapping. `join` names whitespace omitted by a soft wrap;
-/// a hard line break has `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RowMapping {
-    pub columns: Vec<SourceSpan>,
-    pub join: Option<String>,
-}
-
-/// One complete displayed grapheme. `source` refers to original UTF-8 bytes,
-/// `bytes` to the concatenated plain row. A decorative glyph is excluded from
-/// selection/copy even though it takes display columns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceSpan {
-    pub columns: Range<usize>,
-    pub source: Range<usize>,
-    pub bytes: Range<usize>,
-    pub copy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -607,14 +648,9 @@ impl Rendered {
         let line = self.lines.get(row)?.to_string();
         let map = self.mappings.get(row)?;
         Some(
-            map.columns
-                .iter()
-                .filter(|span| {
-                    span.copy
-                        && span.columns.start < columns.end
-                        && columns.start < span.columns.end
-                })
-                .filter_map(|span| line.get(span.bytes.clone()))
+            map.spans_in_columns(&columns)
+                .filter(|span| span.copy)
+                .filter_map(|span| line.get(span.bytes))
                 .collect(),
         )
     }
@@ -643,11 +679,21 @@ pub struct MarkdownChunk {
 
 #[derive(Debug)]
 pub struct StatefulRows {
-    /// Ordinary Ratatui rows, kept for the segment API.
+    /// Ordinary Ratatui rows before conversion with [`Self::into_protocol_rows`].
     pub lines: Vec<Line<'static>>,
+    /// Link regions measured in display cells of these rows.
+    pub links: Vec<Link>,
     pub used_lines: Option<usize>,
     pub ends_with_newline: bool,
     pub definitions_changed: bool,
+}
+
+impl StatefulRows {
+    /// Attach OSC 8 links to the ordinary rows once, for a protocol-aware painter.
+    pub fn into_protocol_rows(mut self) -> Self {
+        engine::attach_hyperlinks(&mut self.lines, &self.links);
+        self
+    }
 }
 
 pub fn render_stateful(
@@ -659,15 +705,12 @@ pub fn render_stateful(
     state: &mut MarkdownState,
     stop_at_cut: bool,
 ) -> StatefulRows {
-    let text = MarkdownText::new(text);
-    let source = MarkdownSource::new(&text, state, MarkdownRenderer::new(style, options, fences));
-    let chunk = source.render(0, state, usize::from(width), stop_at_cut);
-    StatefulRows {
-        lines: chunk.rendered.lines,
-        used_lines: chunk.used_lines,
-        ends_with_newline: chunk.ends_with_newline,
-        definitions_changed: source.definitions_changed(),
-    }
+    MarkdownRenderer::new(style, options, fences).render_rows(
+        text,
+        usize::from(width),
+        state,
+        stop_at_cut,
+    )
 }
 
 impl MarkdownState {
@@ -712,10 +755,17 @@ pub fn lines_with(
     style: &MarkdownStyle,
     fences: &dyn FenceRenderer,
 ) -> Vec<Line<'static>> {
-    render_with(text, width, style, fences).lines
+    MarkdownRenderer::new(style, MarkdownOptions::default(), fences)
+        .render_rows(
+            text,
+            usize::from(width),
+            &mut MarkdownState::default(),
+            false,
+        )
+        .lines
 }
 pub fn lines(text: &str, width: u16, style: &MarkdownStyle) -> Vec<Line<'static>> {
-    render(text, width, style).lines
+    lines_with(text, width, style, &Plain)
 }
 
 #[cfg(test)]

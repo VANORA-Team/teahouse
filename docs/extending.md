@@ -100,7 +100,11 @@ code. `Rendered::source_of` turns a row range back into source, and
 painted there, which is what a click needs. `Document::link_at` does the same
 across blocks, including links in table cells. Each `RowMapping` records the
 source bytes and copyability of its visible columns and any whitespace omitted
-when wrapping. `Rendered::copy_row` applies that mapping to a column range.
+when wrapping. Its `columns` contain compact ranges of adjacent graphemes.
+Use `glyph_at` for a single display cell, `glyphs` to visit individual
+graphemes, or `spans_in_columns` to take a column range while preserving
+grapheme boundaries. `Rendered::copy_row` applies that mapping to a column
+range.
 
 Use `MarkdownOptions` to choose wrapping, block spacing, and boxed or separated
 table cells. `MarkdownStyle` supplies a style per role. Build both with
@@ -109,6 +113,9 @@ contain readable labels and can be painted by Ratatui. With `hyperlinks`
 enabled, call `Rendered::protocol_lines` when handing rows to a painter that
 understands OSC 8. The protocol conversion accepts HTTP, HTTPS and mailto
 targets. A host that handles mouse clicks can use the typed links directly.
+For views that only paint rows and follow links, `MarkdownRenderer::render_rows`
+omits the original-source mappings. `StatefulRows::into_protocol_rows` attaches
+OSC 8 links to those rows for a protocol-aware painter.
 
 `MarkdownState` carries parser state across pieces. `render_stateful` can stop
 at a stable cut, such as a completed paragraph boundary or a code row inside a

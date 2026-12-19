@@ -355,28 +355,29 @@ fn layout_text(source: &str, width: u16, prefix: &StablePrefix) -> (usize, Rende
             previous_end = range.end;
             let mut column = 0;
             let mut byte = 0;
-            let columns = tags
-                .into_iter()
-                .filter_map(|source_range| {
-                    let width = grapheme_width(&source[source_range.clone()]);
-                    let span = SourceSpan {
-                        columns: column..column + width,
-                        bytes: byte..byte + source_range.len(),
-                        source: source_range,
-                        copy: true,
-                    };
-                    column = span.columns.end;
-                    byte = span.bytes.end;
-                    (width != 0).then_some(span)
-                })
-                .collect();
+            let mut mapping = RowMapping {
+                join,
+                ..RowMapping::default()
+            };
+            for source_range in tags {
+                let width = grapheme_width(&source[source_range.clone()]);
+                let end = byte + source_range.len();
+                mapping.push(SourceSpan::grapheme(
+                    column..column + width,
+                    source_range,
+                    byte..end,
+                    true,
+                ));
+                column += width;
+                byte = end;
+            }
             rendered.lines.push(row);
             rendered.rows.push(SourceRow {
                 source: range,
                 wrapped: index != 0,
                 literal: false,
             });
-            rendered.mappings.push(RowMapping { columns, join });
+            rendered.mappings.push(mapping);
         }
         if end < source.len() {
             start = end + 1;

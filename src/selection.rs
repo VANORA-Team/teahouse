@@ -51,7 +51,14 @@ impl SourcePoint {
                 break span.source.start..span.source.start;
             }
             if column < span.columns.end {
-                break span.source.clone();
+                let glyph = span
+                    .glyph_at(column)
+                    .expect("the span contains this column");
+                break if column == glyph.columns.start {
+                    glyph.source.start..glyph.source.start
+                } else {
+                    glyph.source
+                };
             }
             byte = span.source.end;
         };
@@ -184,19 +191,20 @@ fn overlap(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
 fn selected_spans<'a>(
     mapping: &'a RowMapping,
     range: &'a Range<usize>,
-    position: impl Fn(&SourceSpan) -> &Range<usize> + 'a,
-) -> impl Iterator<Item = &'a SourceSpan> {
+    clip: fn(&SourceSpan, &Range<usize>) -> Option<SourceSpan>,
+) -> impl Iterator<Item = SourceSpan> + 'a {
     mapping
         .columns
         .iter()
-        .filter(move |span| span.copy && !overlap(position(span), range).is_empty())
+        .filter(|span| span.copy)
+        .filter_map(move |span| clip(span, range))
 }
 
-fn character_spans<'a>(
+fn character_spans(
     result: &mut Vec<(usize, Range<usize>)>,
     row: usize,
     text: &str,
-    spans: impl Iterator<Item = &'a SourceSpan>,
+    spans: impl Iterator<Item = SourceSpan>,
 ) {
     let mut byte = 0;
     let mut character = 0;
@@ -388,7 +396,8 @@ impl Selection {
                 width,
                 None,
                 |document, index, row, bytes, mapping| {
-                    let mut spans = selected_spans(&mapping, bytes, |span| &span.source).peekable();
+                    let mut spans =
+                        selected_spans(&mapping, bytes, SourceSpan::clip_source).peekable();
                     let has_text = spans.peek().is_some();
                     let bounds = row_source_bounds(&mapping).or_else(|| {
                         document
@@ -430,7 +439,7 @@ impl Selection {
                     }
                     first = false;
                     out.extend(
-                        selected_spans(&mapping, &bytes, |span| &span.bytes)
+                        selected_spans(&mapping, &bytes, SourceSpan::clip_bytes)
                             .map(|span| &text[span.bytes.clone()]),
                     );
                 },
@@ -471,7 +480,7 @@ impl Selection {
         let mut result = Vec::new();
         if let Some(source) = &self.source {
             source.visit_rows(document, width, None, |document, _, row, bytes, mapping| {
-                let spans = selected_spans(&mapping, bytes, |span| &span.source);
+                let spans = selected_spans(&mapping, bytes, SourceSpan::clip_source);
                 if let Some(text) = document.row_text(row, width) {
                     character_spans(&mut result, row, &text, spans);
                 }
@@ -489,7 +498,7 @@ impl Selection {
                             &mut result,
                             row,
                             &text,
-                            selected_spans(&mapping, &bytes, |span| &span.bytes),
+                            selected_spans(&mapping, &bytes, SourceSpan::clip_bytes),
                         );
                     }
                 },
@@ -525,8 +534,8 @@ impl Selection {
         };
         if let Some(source) = &self.source {
             source.visit_rows(document, width, Some(rows), |_, _, row, bytes, mapping| {
-                for span in selected_spans(&mapping, bytes, |span| &span.source) {
-                    paint(row, span);
+                for span in selected_spans(&mapping, bytes, SourceSpan::clip_source) {
+                    paint(row, &span);
                 }
             });
         } else {
@@ -535,8 +544,8 @@ impl Selection {
                 width,
                 overlap(&self.rows(), &rows),
                 |row, _, mapping, bytes, _| {
-                    for span in selected_spans(&mapping, &bytes, |span| &span.bytes) {
-                        paint(row, span);
+                    for span in selected_spans(&mapping, &bytes, SourceSpan::clip_bytes) {
+                        paint(row, &span);
                     }
                 },
             );
@@ -758,6 +767,12 @@ mod tests {
         selection.extend(0, 3);
         assert_eq!(selection.text(&mut document, 20), "👩‍💻");
         assert_eq!(selection.spans(&mut document, 20), vec![(0, 1..4)]);
+
+        document.clear();
+        document.push_text("a\u{200b}b");
+        let mut selection = Selection::new(0, 0);
+        selection.extend(0, 3);
+        assert_eq!(selection.text(&mut document, 20), "a\u{200b}b");
     }
 
     #[test]
