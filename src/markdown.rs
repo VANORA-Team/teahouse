@@ -57,6 +57,56 @@ impl Default for MarkdownStyle {
     }
 }
 
+/// Whether `url` is a plain http(s) destination safe to hand to a terminal.
+fn safe_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+/// Wrap columns `range` of `row` in an OSC 8 open and close sequence.
+///
+/// Columns count display cells, so a run is split where the range starts and
+/// ends; the sequences themselves sit outside any grapheme.
+fn wrap_columns(row: &mut Line<'static>, range: Range<usize>, url: &str) {
+    let mut spans = Vec::with_capacity(row.spans.len() + 2);
+    let mut column = 0;
+    let open = format!("\x1b]8;;{url}\x1b\\");
+    let close = "\x1b]8;;\x1b\\";
+    let mut opened = false;
+    for span in row.spans.drain(..) {
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let start = column;
+            let end = column + grapheme_width(grapheme);
+            if !opened && start >= range.start && end <= range.end {
+                if !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), span.style));
+                }
+                spans.push(Span::raw(open.clone()));
+                opened = true;
+            }
+            if opened && column == range.end {
+                if !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), span.style));
+                }
+                spans.push(Span::raw(close));
+                opened = false;
+            }
+            text.push_str(grapheme);
+            column = end;
+        }
+        if !text.is_empty() {
+            spans.push(Span::styled(text, span.style));
+        }
+    }
+    if opened {
+        spans.push(Span::raw(close));
+    }
+    row.spans = spans;
+}
+
 /// The rendering choices a host can make without changing the styles.
 ///
 /// The defaults are the ones this crate documents: a round bullet and link
@@ -174,6 +224,27 @@ impl Rendered {
             .iter()
             .find(|link| link.row == row && link.columns.contains(&column))
             .map(|link| link.url.as_str())
+    }
+
+    /// Wrap each link label in an OSC 8 sequence for its destination.
+    ///
+    /// The wrapper paints no cells, so the rows keep the columns their links
+    /// recorded; a destination that is not a plain http(s) URL is left alone
+    /// rather than emitted into the terminal.
+    fn apply_hyperlinks(&mut self) {
+        if self.links.is_empty() {
+            return;
+        }
+        let links = self.links.clone();
+        for link in links {
+            let Some(row) = self.lines.get_mut(link.row) else {
+                continue;
+            };
+            if !safe_url(&link.url) || link.columns.is_empty() {
+                continue;
+            }
+            wrap_columns(row, link.columns.clone(), &link.url);
+        }
     }
 
     /// The source text of `rows`, which is what copying a rendered selection
@@ -376,6 +447,9 @@ pub fn render_with_options(
             continue;
         }
         rendered.block("", line, width, style.text, &context, range);
+    }
+    if options.hyperlinks {
+        rendered.apply_hyperlinks();
     }
     rendered
 }
@@ -1281,6 +1355,51 @@ mod tests {
         );
         // A block wrapped into three rows copies once, in its own source bytes.
         assert_eq!(rendered.source_of(2..5, source), "- alpha beta gamma\n");
+    }
+
+    #[test]
+    fn hyperlinks_wrap_only_the_label_and_keep_its_columns() {
+        let style = MarkdownStyle::default();
+        let source = "see [docs](https://example.com) now";
+        let plain = render(source, 80, &style);
+        let linked = render_with_options(
+            source,
+            80,
+            &style,
+            &Plain,
+            MarkdownOptions {
+                hyperlinks: true,
+                ..MarkdownOptions::default()
+            },
+        );
+        let open = "\x1b]8;;https://example.com\x1b\\";
+        let close = "\x1b]8;;\x1b\\";
+        assert_eq!(
+            linked.lines[0].to_string(),
+            format!("see {open}docs{close} now")
+        );
+        assert_eq!(
+            linked.link_at(0, 4),
+            Some("https://example.com"),
+            "the wrapper paints no cells"
+        );
+        assert_eq!(plain.lines[0].to_string(), "see docs now");
+
+        let unsafe_url = render_with_options(
+            "see [docs](javascript:alert) now",
+            80,
+            &style,
+            &Plain,
+            MarkdownOptions {
+                hyperlinks: true,
+                ..MarkdownOptions::default()
+            },
+        );
+        assert_eq!(
+            unsafe_url.lines[0].to_string(),
+            "see docs now",
+            "an unsafe destination stays plain"
+        );
     }
 
     #[test]
