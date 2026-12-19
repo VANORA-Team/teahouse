@@ -179,6 +179,7 @@ fn document_style() -> MarkdownStyle {
         table_header: Style::default()
             .fg(Color::Gray)
             .add_modifier(Modifier::BOLD),
+        ..MarkdownStyle::default()
     }
 }
 

@@ -161,6 +161,47 @@ pub fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+pub fn terminal_hyperlink_target(href: &str) -> Option<&str> {
+    if href.len() > 4096 || href.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, target) = href.split_once(':')?;
+    if target.is_empty() {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("mailto") {
+        return Some(href);
+    }
+    if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && target.starts_with("//")
+    {
+        return Some(href);
+    }
+    None
+}
+
+pub fn is_cjk_break_grapheme(grapheme: &str) -> bool {
+    let Some(character) = grapheme.chars().next() else {
+        return false;
+    };
+    let code = character as u32;
+    matches!(code,
+        0x2e80..=0x2fff
+            | 0x3000..=0x303f
+            | 0x3040..=0x30ff
+            | 0x3100..=0x312f
+            | 0x3130..=0x318f
+            | 0x31a0..=0x31bf
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xa960..=0xa97f
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0xff00..=0xffef
+            | 0x20000..=0x2fa1f
+    )
+}
+
 /// Break `line` into rows of at most `width` columns. An empty logical line
 /// produces one blank row.
 ///
