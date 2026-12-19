@@ -14,7 +14,9 @@ use teahouse::{
     Dispatch, FrameClock, Panel, PanelEvent, ScreenMode, TerminalEvents, TerminalOptions,
     TerminalRuntime, TerminalSession, TerminationSignal, Widget,
     crossterm::{event::Event, terminal},
-    markdown::{FenceRenderer, MarkdownStyle, lines_with},
+    markdown::{
+        FenceRenderer, MarkdownOptions, MarkdownState, MarkdownStyle, lines_with, render_stateful,
+    },
     ratatui::{
         style::{Color, Modifier, Style},
         text::{Line, Text},
@@ -72,6 +74,15 @@ const DOCUMENT: &str = concat!(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // A transcript renders each arriving segment on its own, so the example
+    // checks that the streamed rows and the whole-document rows agree before
+    // it paints the latter.
+    assert_eq!(
+        streamed_document(),
+        document().lines,
+        "the streamed segments must render like the whole document"
+    );
+
     let signal = TerminationSignal::new()?;
     let signal = signal.wait();
     tokio::pin!(signal);
@@ -171,6 +182,45 @@ fn document() -> Text<'static> {
     let style = document_style();
     let fences = Boxed { style: style.code };
     Text::from(lines_with(DOCUMENT, WIDTH, &style, &fences))
+}
+
+/// Render the same document as two streamed segments.
+///
+/// A transcript paints text as it arrives. The first call renders up to the
+/// first cut `render_stateful` reports, and the second renders the rest with
+/// the `MarkdownState` the first left behind. A reference definition or an
+/// open fence crosses a cut through that state; this document's first cut
+/// falls after the heading, so the two segments check that the split itself
+/// leaves every row as the whole document renders it.
+fn streamed_document() -> Vec<Line<'static>> {
+    let style = document_style();
+    let fences = Boxed { style: style.code };
+    let mut state = MarkdownState::default();
+    let first = render_stateful(
+        DOCUMENT,
+        WIDTH,
+        &style,
+        &fences,
+        MarkdownOptions::default(),
+        &mut state,
+        true,
+    );
+    let used = first
+        .used_lines
+        .expect("the document continues after its first block");
+    let rest: String = DOCUMENT.split_inclusive('\n').skip(used).collect();
+    let second = render_stateful(
+        &rest,
+        WIDTH,
+        &style,
+        &fences,
+        MarkdownOptions::default(),
+        &mut state,
+        false,
+    );
+    let mut lines = first.lines;
+    lines.extend(second.lines);
+    lines
 }
 
 /// Draws the `rust` fence as a box and leaves every other language to the
