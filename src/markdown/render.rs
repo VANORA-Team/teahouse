@@ -1054,22 +1054,19 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
 }
 
 fn next_inline_special_offset(text: &str) -> usize {
-    if text.starts_with("![")
-        || text.starts_with("http://")
-        || text.starts_with("https://")
-        || text.starts_with("www.")
-    {
-        return 0;
-    }
-    for (index, character) in text.char_indices() {
-        if matches!(
-            character,
-            '\\' | '`' | '[' | '*' | '_' | '~' | '<' | '$' | '!'
-        ) {
-            return index;
-        }
-        let tail = &text[index..];
-        if tail.starts_with("http://") || tail.starts_with("https://") || tail.starts_with("www.") {
+    // All inline openers are ASCII. Checking only possible prefix bytes also
+    // ensures that every returned offset is a UTF-8 character boundary.
+    let bytes = text.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        let special = match byte {
+            b'\\' | b'`' | b'[' | b'*' | b'_' | b'~' | b'<' | b'$' | b'!' => true,
+            b'h' => {
+                bytes[index..].starts_with(b"http://") || bytes[index..].starts_with(b"https://")
+            }
+            b'w' => bytes[index..].starts_with(b"www."),
+            _ => false,
+        };
+        if special {
             return index;
         }
     }

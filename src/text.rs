@@ -99,6 +99,14 @@ pub fn parse_osc8_sequence(sequence: &str) -> Option<Option<Osc8Link>> {
 }
 
 pub fn grapheme_width(grapheme: &str) -> usize {
+    // Printable ASCII and individual box-drawing characters are one cell
+    // wide under the narrow Unicode width policy used by this renderer.
+    if matches!(
+        grapheme.as_bytes(),
+        [b' '..=b'~'] | [0xe2, 0x94..=0x95, 0x80..=0xbf]
+    ) {
+        return 1;
+    }
     if grapheme == "\t" {
         return 3;
     }

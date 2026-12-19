@@ -105,27 +105,43 @@ fn runs_width(spans: &[Run]) -> usize {
     spans.iter().map(|span| display_width(&span.content)).sum()
 }
 
-fn longest_word_width(spans: &[Run], maximum: usize) -> usize {
+/// Measure a cell's preferred and minimum widths in one walk of its text.
+fn cell_widths(spans: &[Run]) -> (usize, usize, usize) {
+    let mut natural = 0;
+    let mut widest_grapheme = 1;
     let mut widest = 0;
     let mut word = 0;
-    for glyph in glyphs(spans) {
-        if !glyph.text.is_empty() && glyph.text.chars().all(char::is_whitespace) {
-            widest = widest.max(word);
-            word = 0;
+    for span in spans {
+        let content = &span.content;
+        if super::mapping::is_printable_ascii(content) {
+            natural += content.len();
+            for byte in content.bytes() {
+                if byte == b' ' {
+                    widest = widest.max(word);
+                    word = 0;
+                } else {
+                    word += 1;
+                }
+            }
         } else {
-            word += glyph.width();
+            natural += display_width(content);
+            for glyph in content.graphemes(true) {
+                let width = grapheme_width(glyph);
+                widest_grapheme = widest_grapheme.max(width);
+                if glyph.chars().all(char::is_whitespace) {
+                    widest = widest.max(word);
+                    word = 0;
+                } else {
+                    word += width;
+                }
+            }
         }
     }
-    widest.max(word).min(maximum)
-}
-
-fn widest_grapheme_width(spans: &[Run]) -> usize {
-    glyphs(spans)
-        .into_iter()
-        .map(|glyph| glyph.width())
-        .max()
-        .unwrap_or(0)
-        .max(1)
+    (
+        natural,
+        widest_grapheme,
+        widest.max(word).min(30).max(widest_grapheme),
+    )
 }
 
 fn render_raw_table_fallback(raw: &[&str], width: usize, source: &MarkdownText<'_>) -> Vec<Row> {
@@ -175,21 +191,12 @@ pub(super) fn render_markdown_table(
     let mut natural_widths = vec![0usize; columns];
     let mut minimum_grapheme_widths = vec![1usize; columns];
     let mut minimum_word_widths = vec![1usize; columns];
-    for (index, cell) in rendered_header.iter().enumerate() {
-        natural_widths[index] = runs_width(cell);
-        minimum_grapheme_widths[index] = widest_grapheme_width(cell);
-        minimum_word_widths[index] = longest_word_width(cell, 30)
-            .max(minimum_grapheme_widths[index])
-            .max(1);
-    }
-    for row in &rendered_rows {
+    for row in std::iter::once(&rendered_header).chain(&rendered_rows) {
         for (index, cell) in row.iter().enumerate() {
-            natural_widths[index] = natural_widths[index].max(runs_width(cell));
-            minimum_grapheme_widths[index] =
-                minimum_grapheme_widths[index].max(widest_grapheme_width(cell));
-            minimum_word_widths[index] = minimum_word_widths[index]
-                .max(longest_word_width(cell, 30))
-                .max(minimum_grapheme_widths[index]);
+            let (natural, grapheme, word) = cell_widths(cell);
+            natural_widths[index] = natural_widths[index].max(natural);
+            minimum_grapheme_widths[index] = minimum_grapheme_widths[index].max(grapheme);
+            minimum_word_widths[index] = minimum_word_widths[index].max(word);
         }
     }
 
@@ -298,10 +305,10 @@ pub(super) fn render_markdown_table(
     let mut border = Styled::default();
     border.decoration(context.renderer.style.table_border, &format!("┌─{top}─┐"));
     lines.push(border.spans);
-    let header_cells = rendered_header
-        .iter()
+    let mut header_cells = rendered_header
+        .into_iter()
         .enumerate()
-        .map(|(index, cell)| wrap_styled(cell.clone(), column_widths[index]))
+        .map(|(index, cell)| wrap_styled(cell, column_widths[index]))
         .collect::<Vec<_>>();
     let header_lines = header_cells.iter().map(Vec::len).max().unwrap_or(1);
     let mut carried = Style::default();
@@ -310,18 +317,18 @@ pub(super) fn render_markdown_table(
             Styled::follow(carried.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT));
         row.decoration(Style::default(), "│ ");
         let mut end = Style::default();
-        for (index, cell_lines) in header_cells.iter().enumerate() {
+        for (index, cell_lines) in header_cells.iter_mut().enumerate() {
             if index > 0 {
                 row.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
                 row.decoration(Style::default(), " │ ");
             }
             row.add_modifier(Modifier::BOLD);
-            if let Some(cell) = cell_lines.get(line_index) {
-                row.extend_spans(cell.spans.clone());
-            }
             let text_width = cell_lines
                 .get(line_index)
                 .map_or(0, |cell| runs_width(&cell.spans));
+            if let Some(cell) = cell_lines.get_mut(line_index) {
+                row.extend_spans(std::mem::take(&mut cell.spans));
+            }
             // A cell row the wrap cut mid-run keeps its attributes in the padding; a cell that
             // ended its run leaves the style the row carries.
             end = match cell_lines.get(line_index + 1) {
@@ -354,11 +361,12 @@ pub(super) fn render_markdown_table(
         &format!("├─{separator}─┤"),
     );
     lines.push(border.spans);
-    for (row_index, row) in rendered_rows.iter().enumerate() {
-        let cells = row
-            .iter()
+    let row_count = rendered_rows.len();
+    for (row_index, row) in rendered_rows.into_iter().enumerate() {
+        let mut cells = row
+            .into_iter()
             .enumerate()
-            .map(|(index, cell)| wrap_styled(cell.clone(), column_widths[index]))
+            .map(|(index, cell)| wrap_styled(cell, column_widths[index]))
             .collect::<Vec<_>>();
         let row_lines = cells.iter().map(Vec::len).max().unwrap_or(1);
         let mut carried = Style::default();
@@ -368,17 +376,17 @@ pub(super) fn render_markdown_table(
             );
             line.decoration(Style::default(), "│ ");
             let mut end = Style::default();
-            for (index, cell_lines) in cells.iter().enumerate() {
+            for (index, cell_lines) in cells.iter_mut().enumerate() {
                 if index > 0 {
                     line.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
                     line.decoration(Style::default(), " │ ");
                 }
-                if let Some(cell) = cell_lines.get(line_index) {
-                    line.extend_spans(cell.spans.clone());
-                }
                 let text_width = cell_lines
                     .get(line_index)
                     .map_or(0, |cell| runs_width(&cell.spans));
+                if let Some(cell) = cell_lines.get_mut(line_index) {
+                    line.extend_spans(std::mem::take(&mut cell.spans));
+                }
                 end = match cell_lines.get(line_index + 1) {
                     Some(next) => next.carried,
                     None => line.carried,
@@ -394,7 +402,7 @@ pub(super) fn render_markdown_table(
             carried = end.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
             lines.push(line.spans);
         }
-        if row_index + 1 < rendered_rows.len() {
+        if row_index + 1 < row_count {
             let mut border = Styled::default();
             border.decoration(
                 context.renderer.style.table_border,
