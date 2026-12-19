@@ -1,29 +1,30 @@
 //! The layout builders a panel exposes, one variant at a time.
 //!
-//! Number keys 1-5 switch the panel between cross-axis placement, main-axis
-//! distribution, shrinking fixed children, wrapped rows in a scroll, and the
-//! rows a surface reserves for itself. Esc quits.
+//! Number keys 1–6 switch between the built-in layout builders and a custom
+//! layout that rearranges two retained editors as the terminal resizes. Esc quits.
 
 use std::time::Instant;
 
 use anyhow::Result;
 use teahouse::{
-    Align, Dispatch, FrameClock, Justify, Panel, PanelEvent, Role, ScreenMode, TerminalEvents,
-    TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal, Widget,
+    Align, Dispatch, Editor, FrameClock, Justify, Panel, PanelEvent, Role, ScreenMode,
+    TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal, Widget,
     crossterm::{
         event::{Event, KeyCode, KeyEventKind},
         terminal,
     },
+    panel::{LayoutRect, WidgetKey},
     ratatui::{
         Frame,
         layout::Rect,
+        style::{Color, Style},
         text::Line,
         widgets::{Block, Paragraph},
     },
     text::wrap_line,
 };
 
-const HINT: &str = "1 Align  2 Justify  3 Shrink  4 Wrap  5 Rows For  ·  Esc Quit";
+const HINT: &str = "1 Align  2 Justify  3 Shrink  4 Wrap  5 Rows For  6 Custom  ·  Esc Quit";
 
 const PARAGRAPH: &str = "Text that wraps measures the rows it breaks into at \
 the width it is painted at. Inside a scroll region that measurement happens \
@@ -78,6 +79,9 @@ async fn main() -> Result<()> {
             {
                 variant = next;
                 panel.replace(view(variant));
+                if variant == Variant::Custom {
+                    panel.focus_key(&WidgetKey::from_segments(["left", "draft"]));
+                }
                 dirty = true;
                 continue;
             }
@@ -126,6 +130,7 @@ enum Variant {
     Shrink,
     Wrap,
     Rows,
+    Custom,
 }
 
 impl Variant {
@@ -136,6 +141,7 @@ impl Variant {
             KeyCode::Char('3') => Some(Self::Shrink),
             KeyCode::Char('4') => Some(Self::Wrap),
             KeyCode::Char('5') => Some(Self::Rows),
+            KeyCode::Char('6') => Some(Self::Custom),
             _ => None,
         }
     }
@@ -147,6 +153,7 @@ impl Variant {
             Self::Shrink => "Widget::shrink",
             Self::Wrap => "Widget::wrap",
             Self::Rows => "Widget::rows_for",
+            Self::Custom => "Widget::custom_layout",
         }
     }
 
@@ -157,6 +164,7 @@ impl Variant {
             Self::Shrink => "three fixed children share a short row",
             Self::Wrap => "a wrapped paragraph reserves its rows",
             Self::Rows => "a preview surface reserves its rows",
+            Self::Custom => "Tab between drafts and resize to rearrange them",
         }
     }
 
@@ -167,6 +175,7 @@ impl Variant {
             Self::Shrink => 3,
             Self::Wrap => 4,
             Self::Rows => 5,
+            Self::Custom => 6,
         }
     }
 
@@ -177,6 +186,7 @@ impl Variant {
             Self::Shrink => shrink_view(),
             Self::Wrap => wrap_view(),
             Self::Rows => rows_view(),
+            Self::Custom => custom_view(),
         }
     }
 }
@@ -184,7 +194,7 @@ impl Variant {
 /// One panel: the name of the variant, its view, and the keys that switch it.
 fn view(variant: Variant) -> Widget {
     let status = format!(
-        "{} · {} · {} of 5",
+        "{} · {} · {} of 6",
         variant.title(),
         variant.summary(),
         variant.number()
@@ -281,6 +291,36 @@ fn rows_view() -> Widget {
                 .role(Role::Accent),
         ]),
     )
+}
+
+fn custom_view() -> Widget {
+    let draft = |title, scope| {
+        Widget::column(vec![
+            Widget::text(title).role(Role::Accent),
+            Widget::component("draft", Editor::new("")),
+        ])
+        .key_scope(scope)
+    };
+    Widget::custom_layout(
+        vec![draft("Left draft", "left"), draft("Right draft", "right")],
+        |cx| {
+            let height = cx.height.unwrap_or(6);
+            if cx.width >= 48 {
+                let left = (cx.width - 1) / 2;
+                vec![
+                    LayoutRect::new(0, 0, left, height),
+                    LayoutRect::new(left + 1, 0, cx.width - left - 1, height),
+                ]
+            } else {
+                let top = height.saturating_sub(1) / 2;
+                vec![
+                    LayoutRect::new(0, 0, cx.width, top),
+                    LayoutRect::new(0, top + 1, cx.width, height.saturating_sub(top + 1)),
+                ]
+            }
+        },
+    )
+    .highlight_style(Style::new().fg(Color::Black).bg(Color::LightBlue))
 }
 
 /// The border plus the body rows that fit in the surface's inner width.

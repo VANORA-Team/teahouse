@@ -333,6 +333,62 @@ fn async_addresses_survive_updates_but_expire_after_unmount_and_reopen() {
     assert!(new_panel.deliver(root, 45).is_none());
 }
 
+// Stable segments keep duplicate local names and slash-containing keys
+// independent, even when a retained editor moves to a different position.
+#[test]
+fn scoped_editor_keys_keep_mounts_and_drafts_across_reordering() {
+    use crate::Editor;
+
+    let first = || Widget::component("draft", Editor::new("")).key_scope("work/inbox");
+    let nested = || {
+        Widget::column(vec![
+            Widget::component("draft", Editor::new("nested")).key_scope("inbox"),
+        ])
+        .key_scope("work")
+    };
+    let flat = || Widget::component("work/inbox/draft", Editor::new("flat"));
+    let first_key = WidgetKey::from_segments(["work/inbox", "draft"]);
+    let nested_key = WidgetKey::from_segments(["work", "inbox", "draft"]);
+    let mut panel = Panel::new(Widget::column(vec![nested(), first(), flat()]));
+    let address = panel.address_key(&first_key).unwrap();
+    let nested_address = panel.address_key(&nested_key).unwrap();
+    let flat_address = panel.address("work/inbox/draft").unwrap();
+    assert!(panel.focus_key(&first_key));
+    paint(&mut panel, 24, 6);
+    let (dispatch, source) = panel.route_with_key(&Event::Paste("draft to keep".into()));
+    assert!(
+        matches!(dispatch, Dispatch::Event(PanelEvent::Changed { id, value })
+        if id == "draft" && value == "draft to keep")
+    );
+    assert_eq!(source.as_ref(), Some(&first_key));
+
+    panel.replace(Widget::row(vec![first(), flat(), nested()]));
+    paint(&mut panel, 24, 6);
+    assert_eq!(panel.focused_key(), Some(&first_key));
+    assert_eq!(address.key(), Some(&first_key));
+    assert_eq!(panel.address_key(&first_key), Some(address.clone()));
+    assert_eq!(
+        panel.component_key::<Editor>(&first_key).unwrap().text(),
+        "draft to keep"
+    );
+    assert_eq!(
+        panel.component_key::<Editor>(&nested_key).unwrap().text(),
+        "nested"
+    );
+    assert_eq!(
+        panel
+            .component::<Editor>("work/inbox/draft")
+            .unwrap()
+            .text(),
+        "flat"
+    );
+
+    panel.replace(Widget::row(vec![flat(), nested()]));
+    assert!(!panel.accepts(&address));
+    assert!(panel.accepts(&nested_address));
+    assert!(panel.accepts(&flat_address));
+}
+
 // A worker can replace a sibling while an editor owns an unsubmitted draft.
 #[tokio::test]
 async fn bound_views_keep_local_edits_and_retire_removed_controls() {
@@ -650,7 +706,11 @@ fn a_scrolled_control_maps_screen_rows_to_its_content() {
 
         fn event(&mut self, event: &Event, cx: &ComponentContext<'_>) -> Dispatch {
             if let Event::Mouse(mouse) = event
-                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                )
             {
                 self.0.lock().unwrap().push(cx.content_row(mouse.row));
                 return Dispatch::Handled;
@@ -660,13 +720,16 @@ fn a_scrolled_control_maps_screen_rows_to_its_content() {
     }
 
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut panel = Panel::new(Widget::scroll(
-        "scroll",
-        Widget::column(vec![
-            Widget::component("rows", Rows(Arc::clone(&seen))).rows_for(|_| 8),
-            Widget::text("tail"),
-        ]),
-    ));
+    let view = || {
+        Widget::scroll(
+            "scroll",
+            Widget::column(vec![
+                Widget::component("rows", Rows(Arc::clone(&seen))).rows_for(|_| 8),
+                Widget::text("tail"),
+            ]),
+        )
+    };
+    let mut panel = Panel::new(view());
     paint(&mut panel, 10, 4);
     // The scroll region holds the keys; a page down hides four of the eight rows.
     assert_eq!(panel.dispatch(&key(KeyCode::PageDown)), None);
@@ -677,6 +740,122 @@ fn a_scrolled_control_maps_screen_rows_to_its_content() {
         seen.lock().unwrap().as_slice(),
         [4],
         "the first visible row is the control's fifth row"
+    );
+
+    // Replacing a retained control's geometry retires its old hit region.
+    panel.replace(view());
+    assert_eq!(
+        panel.route(&mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0)),
+        Dispatch::Ignored,
+    );
+}
+
+// A custom layout clips placements to its own region. Paint order and
+// pointer targeting agree on which overlapping child is on top.
+#[test]
+fn custom_layout_clips_painted_and_interactive_regions() {
+    let mut panel = Panel::new(Widget::custom_layout(
+        vec![
+            Widget::list("results", vec![ListItem::new("b", "Back")], 0).key_scope("back"),
+            Widget::list("results", vec![ListItem::new("f", "Front")], 0).key_scope("front"),
+            Widget::input("hidden", "hidden"),
+        ],
+        |cx| {
+            let bottom = cx.height.unwrap() - 1;
+            vec![
+                LayoutRect::new(1, bottom - 1, cx.width, 3),
+                LayoutRect::new(cx.width - 2, bottom, 6, 2),
+                LayoutRect::new(0, bottom + 1, cx.width, 1),
+            ]
+        },
+    ));
+    let mut screen = Terminal::new(TestBackend::new(10, 6)).unwrap();
+    screen
+        .draw(|frame| panel.draw(frame, Rect::new(2, 1, 6, 3)))
+        .unwrap();
+    let buffer = screen.backend().buffer();
+    assert_eq!(buffer[(3, 2)].symbol(), "B");
+    assert_eq!(buffer[(6, 3)].symbol(), "F");
+    assert_eq!(buffer[(8, 3)].symbol(), " ");
+    assert_eq!(buffer[(2, 4)].symbol(), " ");
+
+    let click = |x, y| mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    let (dispatch, source) = panel.route_with_key(&click(7, 3));
+    assert!(
+        matches!(dispatch, Dispatch::Event(PanelEvent::Selected { id, item, .. })
+        if id == "results" && item == "f")
+    );
+    assert_eq!(source, Some(WidgetKey::from_segments(["front", "results"])));
+    assert_eq!(panel.route(&click(8, 3)), Dispatch::Ignored);
+    assert_eq!(panel.route(&click(2, 4)), Dispatch::Ignored);
+    assert!(panel.focus("hidden"));
+    assert_eq!(panel.route(&key(KeyCode::Enter)), Dispatch::Ignored);
+}
+
+// A nested scroll reveals a custom placement at its logical row, even when
+// that row exceeds the terminal range. A width change remeasures the child.
+#[test]
+fn custom_layout_measures_and_reveals_nested_scroll_content() {
+    struct Note;
+
+    impl Component for Note {
+        fn measure(&mut self, width: u16) -> Option<u16> {
+            Some(16_u16.div_ceil(width.max(1)))
+        }
+
+        fn render(&mut self, frame: &mut Frame<'_>, cx: &ComponentContext<'_>) {
+            for row in cx.area.y..cx.area.bottom() {
+                frame.render_widget(
+                    Line::from(cx.content_row(row).to_string()),
+                    Rect::new(cx.area.x, row, cx.area.width, 1),
+                );
+            }
+        }
+
+        fn event(&mut self, event: &Event, cx: &ComponentContext<'_>) -> Dispatch {
+            if let Event::Mouse(mouse) = event {
+                return Dispatch::Event(PanelEvent::Submitted {
+                    id: cx.id.to_owned(),
+                    value: cx.content_row(mouse.row).to_string(),
+                });
+            }
+            Dispatch::Ignored
+        }
+    }
+
+    let content = Widget::custom_layout(
+        vec![Widget::component("note", Note), Widget::input("after", "X")],
+        |cx| {
+            let width = cx.width / 2;
+            let rows = cx.rows_for(0, width).unwrap();
+            let start = usize::MAX - 16;
+            vec![
+                LayoutRect::new(1, start, width, rows),
+                LayoutRect::new(1, start + rows, width, 1),
+            ]
+        },
+    );
+    let mut panel = Panel::new(Widget::scroll(
+        "outer",
+        Widget::column(vec![
+            Widget::text("header").length(4),
+            Widget::scroll("inner", content).length(3),
+        ]),
+    ));
+    assert!(panel.focus("after"));
+    let short = paint(&mut panel, 16, 3);
+    assert_eq!(short.backend().buffer()[(1, 2)].symbol(), "X");
+
+    let wide = paint(&mut panel, 16, 7);
+    assert_eq!(wide.backend().buffer()[(1, 4)].symbol(), "0");
+    assert_eq!(wide.backend().buffer()[(1, 6)].symbol(), "X");
+
+    let narrow = paint(&mut panel, 8, 7);
+    assert_eq!(narrow.backend().buffer()[(1, 4)].symbol(), "2");
+    assert_eq!(narrow.backend().buffer()[(1, 6)].symbol(), "X");
+    assert!(
+        matches!(panel.route(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 4)),
+        Dispatch::Event(PanelEvent::Submitted { id, value }) if id == "note" && value == "2")
     );
 }
 
@@ -864,12 +1043,13 @@ fn a_row_places_its_children_on_the_cross_axis() {
         (Align::End, 2),
         (Align::Stretch, 0),
     ] {
-        let mut panel =
-            Panel::new(Widget::row(vec![Widget::text("a"), Widget::text("b")]).align(align));
-        let screen = paint(&mut panel, 2, 3);
+        let mut panel = Panel::new(
+            Widget::row(vec![Widget::text("a").length(3), Widget::text("b")]).align(align),
+        );
+        let screen = paint(&mut panel, 4, 3);
         let buffer = screen.backend().buffer();
         assert_eq!(buffer[(0, row)].symbol(), "a", "{align:?}");
-        assert_eq!(buffer[(1, row)].symbol(), "b", "{align:?}");
+        assert_eq!(buffer[(3, row)].symbol(), "b", "{align:?}");
         for other in (0..3).filter(|other| *other != row) {
             assert_eq!(
                 buffer[(0, other)].symbol(),
@@ -932,6 +1112,31 @@ async fn retained_components_keep_edits_and_retire_their_workers() {
         panel.component::<crate::Editor>("view").unwrap().text(),
         "草稿"
     );
+}
+
+// A selection style follows the subtree, and child overrides can change its
+// foreground without replacing the inherited background.
+#[test]
+fn highlight_styles_inherit_and_compose_in_their_subtree() {
+    let mut panel = Panel::new(Widget::column(vec![
+        Widget::column(vec![
+            Widget::list("local", list(1), 0).length(1),
+            Widget::list("override", list(1), 0)
+                .highlight_style(Style::new().fg(Color::Magenta))
+                .length(1),
+        ])
+        .highlight_style(Style::new().fg(Color::Yellow).bg(Color::Blue))
+        .length(2),
+        Widget::list("outside", list(1), 0),
+    ]));
+    panel.set_theme(Theme::default().with(Role::Selection, Style::new().bg(Color::Red)));
+    let screen = paint(&mut panel, 10, 3);
+    let buffer = screen.backend().buffer();
+    assert_eq!(buffer[(0, 0)].fg, Color::Yellow);
+    assert_eq!(buffer[(0, 0)].bg, Color::Blue);
+    assert_eq!(buffer[(0, 1)].fg, Color::Magenta);
+    assert_eq!(buffer[(0, 1)].bg, Color::Blue);
+    assert_eq!(buffer[(0, 2)].bg, Color::Red);
 }
 
 // A theme swap must take effect on retained widgets and keep local overrides.

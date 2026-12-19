@@ -31,7 +31,8 @@ pub use component::{Component, ComponentContext, ComponentWake};
 
 mod layout;
 mod signal;
-use layout::{Limits, Spacing};
+use layout::{CustomLayout, Limits, Spacing};
+pub use layout::{LayoutContext, LayoutRect};
 use signal::Invalidation;
 pub use signal::{Memo, Signal};
 
@@ -97,7 +98,43 @@ impl ListItem {
     }
 }
 
-/// A widget specification. Interactive ids must be unique within a panel.
+/// A stable app-assigned key for an interactive widget in a panel.
+///
+/// The final segment is the widget's local id. Earlier segments are the
+/// enclosing [`Widget::key_scope`] values, in outer-to-inner order. A plain
+/// panel id is a single segment. Every segment is compared as-is.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct WidgetKey(Arc<[String]>);
+
+impl WidgetKey {
+    /// Build a key from its scope segments and local id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no segments.
+    pub fn from_segments(segments: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let segments: Arc<[_]> = segments.into_iter().map(Into::into).collect();
+        assert!(!segments.is_empty(), "a widget key needs a local id");
+        Self(segments)
+    }
+
+    pub fn segments(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn local_id(&self) -> &str {
+        self.0.last().expect("a widget key has a local id")
+    }
+
+    fn resolve_scope(&mut self, scope: &[String]) {
+        if self.0[..self.0.len() - 1] != *scope {
+            *self = Self::from_segments(scope.iter().map(String::as_str).chain([self.local_id()]));
+        }
+    }
+}
+
+/// A widget specification. Interactive ids must be non-empty and unique
+/// within their explicit key scope in a panel.
 pub struct Widget {
     kind: Kind,
     size: Size,
@@ -110,6 +147,7 @@ pub struct Widget {
     reported_rows: AtomicUsize,
     wrap: bool,
     shrink: u16,
+    key_scope: Vec<String>,
     focus_group: Option<String>,
     rows_for: Option<Arc<dyn Fn(u16) -> u16 + Send + Sync>>,
 }
@@ -129,7 +167,7 @@ enum Kind {
     },
     Surface(String),
     Custom {
-        id: String,
+        key: WidgetKey,
         kind: Interactive,
         pending: Option<Box<dyn Component>>,
     },
@@ -138,18 +176,22 @@ enum Kind {
         children: Vec<Widget>,
         spacing: Spacing,
     },
+    Layout {
+        children: Vec<Widget>,
+        layout: CustomLayout,
+    },
     Input {
-        id: String,
+        key: WidgetKey,
         value: String,
         placeholder: String,
     },
     List {
-        id: String,
+        key: WidgetKey,
         items: Vec<ListItem>,
         selected: usize,
     },
     Scroll {
-        id: String,
+        key: WidgetKey,
         content: Box<Widget>,
     },
     Popup {
@@ -217,6 +259,7 @@ impl Widget {
             reported_rows: AtomicUsize::new(0),
             wrap: false,
             shrink: 0,
+            key_scope: Vec::new(),
             focus_group: None,
             rows_for: None,
         }
@@ -251,7 +294,7 @@ impl Widget {
 
     pub fn input(id: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(Kind::Input {
-            id: id.into(),
+            key: WidgetKey::from_segments([id]),
             value: single_line(&value.into()),
             placeholder: String::new(),
         })
@@ -259,7 +302,7 @@ impl Widget {
 
     pub fn list(id: impl Into<String>, items: Vec<ListItem>, selected: usize) -> Self {
         Self::new(Kind::List {
-            id: id.into(),
+            key: WidgetKey::from_segments([id]),
             selected: ListSelection::new(selected, items.len())
                 .selected()
                 .unwrap_or_default(),
@@ -269,7 +312,7 @@ impl Widget {
 
     pub fn scroll(id: impl Into<String>, content: Self) -> Self {
         Self::new(Kind::Scroll {
-            id: id.into(),
+            key: WidgetKey::from_segments([id]),
             content: Box::new(content),
         })
     }
@@ -294,6 +337,17 @@ impl Widget {
     /// weight. The smallest weight is one. This overrides a previous `length`.
     pub fn grow(mut self, weight: u16) -> Self {
         self.size = Size::Grow(weight.max(1));
+        self
+    }
+
+    /// Add one stable identity segment to this widget and its descendants.
+    ///
+    /// Rebuilding or moving the subtree keeps its interactive widgets mounted
+    /// when their full key and type stay the same. Build the matching key with
+    /// [`WidgetKey::from_segments`] for addressed access from the application.
+    /// Multiple calls on a widget append segments in call order.
+    pub fn key_scope(mut self, segment: impl Into<String>) -> Self {
+        self.key_scope.push(segment.into());
         self
     }
 
@@ -331,11 +385,9 @@ impl Widget {
 
     /// Report the rows this widget needs at the width it is given.
     ///
-    /// A scroll region measures its content before laying it out, so a widget
-    /// that wraps its own text reserves the rows it will paint. The callback
-    /// receives the content width and runs whenever the region lays its
-    /// content out: it may read the current content, and must stay cheap and
-    /// free of side effects.
+    /// Layouts that use natural heights, including scroll regions, measure
+    /// content before placing it. The callback receives the allocated width
+    /// and must stay cheap and free of side effects.
     pub fn rows_for(mut self, rows: impl Fn(u16) -> u16 + Send + Sync + 'static) -> Self {
         self.rows_for = Some(Arc::new(rows));
         self
@@ -347,11 +399,14 @@ impl Widget {
         self
     }
 
+    /// Set explicit style properties for this widget and its subtree.
     pub fn style(mut self, style: Style) -> Self {
         self.style = style;
         self
     }
 
+    /// Set a local selection and cursor style inherited by the subtree.
+    /// Descendants can patch it by setting their own highlight style.
     pub fn highlight_style(mut self, style: Style) -> Self {
         self.highlight = Some(style);
         self
@@ -364,67 +419,85 @@ impl Widget {
         self
     }
 
-    fn interactive(&self) -> Option<(&str, Interactive)> {
+    fn key(&self) -> Option<&WidgetKey> {
         match &self.kind {
-            Kind::Custom { id, kind, .. } => Some((id, *kind)),
-            Kind::Input { id, .. } => Some((id, Interactive::Input)),
-            Kind::List { id, .. } => Some((id, Interactive::List)),
-            Kind::Scroll { id, .. } => Some((id, Interactive::Scroll)),
+            Kind::Custom { key, .. }
+            | Kind::Input { key, .. }
+            | Kind::List { key, .. }
+            | Kind::Scroll { key, .. } => Some(key),
             _ => None,
         }
     }
 
-    /// Recompute the rows this subtree needs at `width`.
-    ///
-    /// Each child of a vertical container sees the same width. A row reports
-    /// its tallest child, so its children are measured at the row's own width
-    /// and the share each one ends up with is left to layout.
-    fn measure_rows(&self, width: u16, components: &mut HashMap<String, ComponentState>) {
+    fn scoped_interactive(&mut self, scope: &[String]) -> Option<(&WidgetKey, Interactive)> {
+        let (key, kind) = match &mut self.kind {
+            Kind::Custom { key, kind, .. } => (key, *kind),
+            Kind::Input { key, .. } => (key, Interactive::Input),
+            Kind::List { key, .. } => (key, Interactive::List),
+            Kind::Scroll { key, .. } => (key, Interactive::Scroll),
+            _ => return None,
+        };
+        key.resolve_scope(scope);
+        Some((key, kind))
+    }
+
+    /// Recompute the rows this subtree needs at its allocated `width`.
+    fn measure_rows(
+        &self,
+        width: u16,
+        components: &mut HashMap<WidgetKey, ComponentState>,
+        epoch: u64,
+    ) {
         let width = width.min(self.width.ceiling().min(u16::MAX as usize) as u16);
-        if self.wrap
-            && let Kind::Text(text) = &self.kind
-        {
-            let rows: usize = text
-                .lines
-                .iter()
-                .map(|line| wrap_line(line, usize::from(width.max(1))).len())
-                .sum();
-            self.reported_rows.store(rows.max(1), Ordering::Release);
-        }
-        if let Some(rows) = &self.rows_for {
-            let rows = usize::from(rows(width)).max(1);
-            self.reported_rows.store(rows, Ordering::Release);
-        }
-        if let Kind::Custom { id, .. } = &self.kind {
-            let measured = components
-                .get_mut(id)
-                .and_then(|state| state.custom.as_mut())
-                .and_then(|mounted| mounted.measure(width));
-            if let Some(rows) = measured {
-                self.reported_rows
-                    .store(usize::from(rows).max(1), Ordering::Release);
-            } else if self.rows_for.is_none() {
-                // None means the control no longer needs a custom height. Do
-                // not leave the previous measurement pinned in the widget.
-                self.reported_rows.store(1, Ordering::Release);
+        let mut reported = self
+            .rows_for
+            .as_ref()
+            .map(|rows| usize::from(rows(width)).max(1));
+        match &self.kind {
+            Kind::Text(text) if self.wrap && reported.is_none() => {
+                let rows: usize = text
+                    .lines
+                    .iter()
+                    .map(|line| wrap_line(line, usize::from(width.max(1))).len())
+                    .sum();
+                reported = Some(rows.max(1));
             }
-        }
-        let widths = match &self.kind {
+            Kind::Custom { key, .. } => {
+                if let Some(rows) = components
+                    .get_mut(key)
+                    .and_then(|state| state.custom.as_mut())
+                    .and_then(|mounted| mounted.measure(width))
+                {
+                    reported = Some(usize::from(rows).max(1));
+                }
+            }
             Kind::Container {
                 direction,
                 children,
                 spacing,
-            } => spacing.child_widths(*direction, children, width),
-            _ => vec![width; self.children().len()],
-        };
-        for (child, width) in self.children().iter().zip(widths) {
-            child.measure_rows(width, components);
+            } => {
+                spacing.measure_children(*direction, children, width, components, epoch);
+            }
+            Kind::Layout { children, layout } => {
+                let rects = layout.arrange(children, width, None, epoch, components);
+                reported.get_or_insert_with(|| CustomLayout::natural_height(&rects));
+            }
+            Kind::Scroll { content, .. } => content.measure_rows(width, components, epoch),
+            Kind::Popup {
+                body, width: cap, ..
+            } => {
+                body.measure_rows(width.min(*cap).saturating_sub(2), components, epoch);
+            }
+            Kind::Bound { body, .. } => body.measure_rows(width, components, epoch),
+            _ => {}
         }
+        self.reported_rows
+            .store(reported.unwrap_or_default(), Ordering::Release);
     }
 
     fn children(&self) -> &[Self] {
         match &self.kind {
-            Kind::Container { children, .. } => children,
+            Kind::Container { children, .. } | Kind::Layout { children, .. } => children,
             Kind::Scroll { content, .. } => std::slice::from_ref(content),
             Kind::Popup { body, .. } | Kind::Bound { body, .. } => std::slice::from_ref(body),
             _ => &[],
@@ -433,7 +506,7 @@ impl Widget {
 
     fn children_mut(&mut self) -> &mut [Self] {
         match &mut self.kind {
-            Kind::Container { children, .. } => children,
+            Kind::Container { children, .. } | Kind::Layout { children, .. } => children,
             Kind::Scroll { content, .. } => std::slice::from_mut(content),
             Kind::Popup { body, .. } | Kind::Bound { body, .. } => std::slice::from_mut(body),
             _ => &mut [],
@@ -451,6 +524,8 @@ impl Widget {
     }
 }
 
+/// Actions from a widget in the panel. The `id` is the widget's local id.
+/// Use [`Panel::route_with_key`] when handling actions from multiple scopes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PanelEvent {
     Changed {
@@ -485,13 +560,19 @@ static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
 /// Address of one mount of a widget, used to route an asynchronous result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComponentAddress {
-    id: String,
+    key: Option<WidgetKey>,
     mount: u64,
 }
 
 impl ComponentAddress {
+    /// The local id, or an empty string for the panel itself.
     pub fn id(&self) -> &str {
-        &self.id
+        self.key.as_ref().map_or("", WidgetKey::local_id)
+    }
+
+    /// The full key of the mounted widget. The panel itself has no key.
+    pub fn key(&self) -> Option<&WidgetKey> {
+        self.key.as_ref()
     }
 }
 
@@ -537,7 +618,8 @@ impl ComponentState {
 #[derive(Clone, Copy)]
 struct Bounds {
     x: u16,
-    y: i64,
+    // A logical row can exceed i64::MAX and scroll upward before clipping.
+    y: i128,
     width: u16,
     height: usize,
     intrinsic: bool,
@@ -568,7 +650,7 @@ impl Bounds {
     }
 
     fn rows_hidden_above(self, clip: Rect) -> usize {
-        usize::try_from(i64::from(clip.y).saturating_sub(self.y)).unwrap_or_default()
+        usize::try_from(i128::from(clip.y).saturating_sub(self.y)).unwrap_or_default()
     }
 }
 
@@ -578,14 +660,14 @@ fn reveal_row(offset: usize, row: usize, viewport: usize) -> usize {
         .max(row.saturating_add(1).saturating_sub(viewport))
 }
 
-fn as_offset(rows: usize) -> i64 {
-    i64::try_from(rows).unwrap_or(i64::MAX)
+fn as_offset(rows: usize) -> i128 {
+    rows as i128
 }
 
 // Each visible interactive widget records the same rectangle and content offset
 // that its painter used. In particular a clipped list never hits invisible rows.
 struct Hit {
-    id: String,
+    key: WidgetKey,
     kind: Interactive,
     rect: Rect,
     content_start: usize,
@@ -610,9 +692,9 @@ pub struct Panel {
     root: Widget,
     invalidation: Arc<Invalidation>,
     mount_id: u64,
-    components: HashMap<String, ComponentState>,
-    focus_order: Vec<String>,
-    focus: Option<String>,
+    components: HashMap<WidgetKey, ComponentState>,
+    focus_order: Vec<WidgetKey>,
+    focus: Option<WidgetKey>,
     focus_group: Option<String>,
     hits: Vec<Hit>,
     theme: Theme,
@@ -671,9 +753,9 @@ impl Panel {
         // bindings against and the per-panel state it fills.
         struct Walk<'a> {
             invalidation: &'a Arc<Invalidation>,
-            order: &'a mut Vec<String>,
-            states: &'a mut HashMap<String, ComponentState>,
-            visited: &'a mut HashSet<String>,
+            order: &'a mut Vec<WidgetKey>,
+            states: &'a mut HashMap<WidgetKey, ComponentState>,
+            visited: &'a mut HashSet<WidgetKey>,
         }
 
         fn visit(
@@ -681,6 +763,7 @@ impl Panel {
             mut replaced: bool,
             walk: &mut Walk<'_>,
             path: &mut Vec<usize>,
+            scope: &mut Vec<String>,
             group: Option<&str>,
         ) -> bool {
             let group = widget
@@ -693,16 +776,22 @@ impl Panel {
                 **body = next;
                 replaced = true;
             }
-            if let Some((id, kind)) = widget.interactive() {
-                assert!(!id.is_empty(), "panel component id must be non-empty");
+            let outer_scope = scope.len();
+            scope.extend_from_slice(&widget.key_scope);
+            if let Some((key, kind)) = widget.scoped_interactive(scope) {
                 assert!(
-                    walk.visited.insert(id.to_owned()),
-                    "duplicate panel component id: {id}"
+                    !key.local_id().is_empty(),
+                    "panel component id must be non-empty"
                 );
-                walk.order.push(id.to_owned());
+                assert!(
+                    walk.visited.insert(key.clone()),
+                    "duplicate panel component key: {:?}",
+                    key.segments(),
+                );
+                walk.order.push(key.clone());
                 let state = walk
                     .states
-                    .entry(id.to_owned())
+                    .entry(key.clone())
                     .or_insert_with(|| ComponentState::new(kind));
                 if state.kind != kind {
                     *state = ComponentState::new(kind);
@@ -713,10 +802,10 @@ impl Panel {
                     state.follow_selection = true;
                 }
             }
-            if let Kind::Custom { id, pending, .. } = &mut widget.kind
+            if let Kind::Custom { key, pending, .. } = &mut widget.kind
                 && let Some(control) = pending.take()
             {
-                let slot = &mut walk.states.get_mut(id).expect("mounted control").custom;
+                let slot = &mut walk.states.get_mut(key).expect("mounted control").custom;
                 if let Some(mounted) = slot {
                     mounted.update(control);
                 } else {
@@ -726,9 +815,10 @@ impl Panel {
             let mut changed = replaced;
             for (index, child) in widget.children_mut().iter_mut().enumerate() {
                 path.push(index);
-                changed |= visit(child, replaced, walk, path, group.as_deref());
+                changed |= visit(child, replaced, walk, path, scope, group.as_deref());
                 path.pop();
             }
+            scope.truncate(outer_scope);
             if changed && let Kind::Container { spacing, .. } = &mut widget.kind {
                 spacing.invalidate();
             }
@@ -743,7 +833,14 @@ impl Panel {
             states: &mut self.components,
             visited: &mut visited,
         };
-        let changed = visit(&mut self.root, replaced, &mut walk, &mut Vec::new(), None);
+        let changed = visit(
+            &mut self.root,
+            replaced,
+            &mut walk,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        );
         self.components.retain(|id, _| visited.contains(id));
         if self.focus.as_ref().is_none_or(|id| !visited.contains(id)) {
             self.focus.clone_from(&self.focus_order.first().cloned());
@@ -751,11 +848,17 @@ impl Panel {
         changed
     }
 
+    /// Focus a widget whose id has no enclosing key scope.
     pub fn focus(&mut self, id: &str) -> bool {
-        if !self.components.contains_key(id) {
+        self.focus_key(&WidgetKey::from_segments([id]))
+    }
+
+    /// Focus the widget with this full key, including any scopes.
+    pub fn focus_key(&mut self, key: &WidgetKey) -> bool {
+        if !self.components.contains_key(key) {
             return false;
         }
-        self.focus = Some(id.to_owned());
+        self.focus = Some(key.clone());
         self.follow_focus();
         true
     }
@@ -767,9 +870,9 @@ impl Panel {
         let path = self.components[id].path.clone();
         let mut widget = &self.root;
         for index in path {
-            if let Kind::Scroll { id, .. } = &widget.kind {
+            if let Kind::Scroll { key, .. } = &widget.kind {
                 self.components
-                    .get_mut(id)
+                    .get_mut(key)
                     .expect("mounted scroll")
                     .follow_selection = true;
             }
@@ -777,25 +880,37 @@ impl Panel {
         }
     }
 
+    /// The local id of the visible focused widget. Use [`Panel::focused_key`]
+    /// to distinguish widgets with the same id in different scopes.
     pub fn focused(&self) -> Option<&str> {
+        self.focused_key().map(WidgetKey::local_id)
+    }
+
+    /// The full key of the visible focused widget.
+    pub fn focused_key(&self) -> Option<&WidgetKey> {
         self.focus
-            .as_deref()
-            .filter(|id| self.components[*id].visible)
+            .as_ref()
+            .filter(|key| self.components[*key].visible)
     }
 
     /// Reads the mounted input at focus so hosts can route a clipboard action.
     pub fn focused_input(&self) -> Option<(ComponentAddress, &str)> {
-        let id = self.focused()?;
-        let state = self.components.get(id)?;
+        let key = self.focused_key()?;
+        let state = self.components.get(key)?;
         let Kind::Input { value, .. } = &self.root.find(&state.path).kind else {
             return None;
         };
-        Some((self.address(id)?, value))
+        Some((self.address_key(key)?, value))
     }
 
     /// Read the selection model when a mounted list is drawn by an application adapter.
     pub fn list_selection(&self, id: &str) -> Option<ListSelection> {
-        let state = self.components.get(id)?;
+        self.list_selection_key(&WidgetKey::from_segments([id]))
+    }
+
+    /// Read the selection model by full widget key.
+    pub fn list_selection_key(&self, key: &WidgetKey) -> Option<ListSelection> {
+        let state = self.components.get(key)?;
         match &self.root.find(&state.path).kind {
             Kind::List {
                 selected, items, ..
@@ -806,7 +921,12 @@ impl Panel {
 
     /// Apply a hit from an application adapter's painted list rows.
     pub fn select_list(&mut self, id: &str, index: usize) -> bool {
-        let Some(state) = self.components.get_mut(id) else {
+        self.select_list_key(&WidgetKey::from_segments([id]), index)
+    }
+
+    /// Apply a hit from an application adapter by full widget key.
+    pub fn select_list_key(&mut self, key: &WidgetKey, index: usize) -> bool {
+        let Some(state) = self.components.get_mut(key) else {
             return false;
         };
         let Kind::List {
@@ -820,7 +940,7 @@ impl Panel {
         }
         *selected = index;
         state.follow_selection = true;
-        if self.focus.as_deref() == Some(id) {
+        if self.focus.as_ref() == Some(key) {
             self.follow_focus();
         }
         true
@@ -829,25 +949,30 @@ impl Panel {
     /// Address of the panel for work associated with the whole view.
     pub fn root_address(&self) -> ComponentAddress {
         ComponentAddress {
-            id: String::new(),
+            key: None,
             mount: self.mount_id,
         }
     }
 
     pub fn address(&self, id: &str) -> Option<ComponentAddress> {
-        let state = self.components.get(id)?;
+        self.address_key(&WidgetKey::from_segments([id]))
+    }
+
+    /// Address the mount identified by a full widget key.
+    pub fn address_key(&self, key: &WidgetKey) -> Option<ComponentAddress> {
+        let state = self.components.get(key)?;
         Some(ComponentAddress {
-            id: id.to_owned(),
+            key: Some(key.clone()),
             mount: state.mount,
         })
     }
 
     pub fn accepts(&self, address: &ComponentAddress) -> bool {
-        if address.id().is_empty() {
+        let Some(key) = address.key() else {
             return address.mount == self.mount_id;
-        }
+        };
         self.components
-            .get(address.id())
+            .get(key)
             .is_some_and(|state| state.mount == address.mount)
     }
 
@@ -894,7 +1019,7 @@ impl Panel {
         let mut painter = Painter {
             frame,
             surface: &mut surface,
-            focus: self.focus.as_deref().filter(|_| active),
+            focus: self.focus.as_ref().filter(|_| active),
             theme: &self.theme,
             components: &mut self.components,
             hits: &mut self.hits,
@@ -904,7 +1029,10 @@ impl Panel {
             &self.root,
             Bounds::from_rect(area),
             area,
-            self.theme.style(Role::Text),
+            PaintStyle {
+                text: self.theme.style(Role::Text),
+                highlight: None,
+            },
         );
     }
 
@@ -919,8 +1047,33 @@ impl Panel {
     /// Route input to a component once. Hosts can forward ignored events to
     /// application shortcuts or a surface, subject to their own modal policy.
     pub fn route(&mut self, event: &Event) -> Dispatch {
+        self.route_with_key(event).0
+    }
+
+    /// Route input once and report the full widget key alongside any change,
+    /// selection or submission event. A custom control's action is attributed
+    /// to the control that returned it, including on an unfocused mouse hit.
+    pub fn route_with_key(&mut self, event: &Event) -> (Dispatch, Option<WidgetKey>) {
+        let (dispatch, source) = match event {
+            Event::Mouse(mouse) => self.mouse(*mouse),
+            _ => {
+                let source = self.focus.clone();
+                (self.keyboard(event), source)
+            }
+        };
+        let source = match dispatch {
+            Dispatch::Event(
+                PanelEvent::Changed { .. }
+                | PanelEvent::Selected { .. }
+                | PanelEvent::Submitted { .. },
+            ) => source,
+            _ => None,
+        };
+        (dispatch, source)
+    }
+
+    fn keyboard(&mut self, event: &Event) -> Dispatch {
         let key = match event {
-            Event::Mouse(mouse) => return self.mouse(*mouse),
             Event::Key(key) if key.kind != KeyEventKind::Release => Some(*key),
             Event::Paste(_) => None,
             _ => return Dispatch::Ignored,
@@ -958,11 +1111,11 @@ impl Panel {
                 return Dispatch::Event(PanelEvent::Cancel);
             }
         }
-        let Some(id) = self.focus.as_ref() else {
+        let Some(source) = self.focus.as_ref() else {
             return Dispatch::Ignored;
         };
-        let target = self.hits.iter().find(|hit| &hit.id == id);
-        let state = self.components.get_mut(id).expect("mounted focus");
+        let target = self.hits.iter().find(|hit| &hit.key == source);
+        let state = self.components.get_mut(source).expect("mounted focus");
         if !state.visible {
             return Dispatch::Ignored;
         }
@@ -971,13 +1124,13 @@ impl Panel {
             Kind::Input { value, .. } => {
                 if key.is_some_and(|key| key.code == KeyCode::Enter) {
                     return Dispatch::Event(PanelEvent::Submitted {
-                        id: id.clone(),
+                        id: source.local_id().to_owned(),
                         value: value.clone(),
                     });
                 }
                 match edit_input(value, &mut state.cursor, event) {
                     Edit::Changed => Dispatch::Event(PanelEvent::Changed {
-                        id: id.clone(),
+                        id: source.local_id().to_owned(),
                         value: value.clone(),
                     }),
                     Edit::Consumed => Dispatch::Handled,
@@ -996,7 +1149,7 @@ impl Panel {
                         return Dispatch::Handled;
                     };
                     return Dispatch::Event(PanelEvent::Submitted {
-                        id: id.clone(),
+                        id: source.local_id().to_owned(),
                         value: item.id.clone(),
                     });
                 }
@@ -1011,7 +1164,7 @@ impl Panel {
                 }
                 *selected = next;
                 let event = PanelEvent::Selected {
-                    id: id.clone(),
+                    id: source.local_id().to_owned(),
                     index: next,
                     item: items[next].id.clone(),
                 };
@@ -1037,11 +1190,11 @@ impl Panel {
     /// Whether the focused custom control asked to see `key` before the panel
     /// handles it. Built-in controls never do.
     fn focused_control_captures(&self, key: &KeyEvent) -> bool {
-        let Some(id) = self.focus.as_deref() else {
+        let Some(source) = self.focus.as_ref() else {
             return false;
         };
         self.components
-            .get(id)
+            .get(source)
             .filter(|state| state.visible)
             .and_then(|state| state.custom.as_ref())
             .is_some_and(|mounted| mounted.captures_key(key))
@@ -1049,16 +1202,20 @@ impl Panel {
 
     /// Route one event to the focused custom control, if it is visible.
     fn route_to_focused(&mut self, event: &Event) -> Dispatch {
-        let Some(id) = self.focus.clone() else {
+        let Some(source) = self.focus.as_ref() else {
             return Dispatch::Ignored;
         };
-        let Some(state) = self.components.get_mut(&id).filter(|state| state.visible) else {
+        let Some(state) = self
+            .components
+            .get_mut(source)
+            .filter(|state| state.visible)
+        else {
             return Dispatch::Ignored;
         };
         let Some(mounted) = state.custom.as_mut() else {
             return Dispatch::Ignored;
         };
-        mounted.event(&id, true, event)
+        mounted.event(source.local_id(), true, event)
     }
 
     /// Cycle Tab through the controls of `group` only.
@@ -1085,18 +1242,18 @@ impl Panel {
         }
     }
 
-    fn in_focus_group(&self, id: &str) -> bool {
+    fn in_focus_group(&self, key: &WidgetKey) -> bool {
         let Some(group) = self.focus_group.as_deref() else {
             return true;
         };
         self.components
-            .get(id)
+            .get(key)
             .and_then(|state| state.group.as_deref())
             == Some(group)
     }
 
     fn step_focus(&mut self, backward: bool) -> bool {
-        let in_group: Vec<String> = self
+        let in_group: Vec<WidgetKey> = self
             .focus_order
             .iter()
             .filter(|id| self.in_focus_group(id))
@@ -1129,48 +1286,49 @@ impl Panel {
         false
     }
 
-    fn mouse(&mut self, mouse: MouseEvent) -> Dispatch {
+    fn mouse(&mut self, mouse: MouseEvent) -> (Dispatch, Option<WidgetKey>) {
         let down = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
         let up = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
         if down {
             self.capture = None;
         }
-        let captured = self.capture.as_ref().filter(|addr| {
-            self.accepts(addr)
+        let captured = self.capture.as_ref().and_then(|addr| {
+            let key = addr.key()?;
+            // A retained mount can be clipped or its hits cleared by replace.
+            (self.accepts(addr)
                 && (up || matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)))
+                && self.hits.iter().any(|hit| &hit.key == key))
+            .then_some(key.clone())
         });
-        let custom = captured.map(|addr| addr.id.clone()).or_else(|| {
+        let custom = captured.or_else(|| {
             self.hits
                 .iter()
                 .rev()
                 .find(|h| h.contains(mouse))
                 .filter(|h| matches!(h.kind, Interactive::Custom(_)))
-                .map(|h| h.id.clone())
+                .map(|h| h.key.clone())
         });
         if up {
             self.capture = None;
         }
-        if let Some(id) = custom {
+        if let Some(key) = custom {
             if down {
-                self.focus(&id);
+                self.focus_key(&key);
             }
-            let state = self.components.get_mut(&id).expect("mounted control");
-            if !state.visible {
-                return Dispatch::Ignored;
-            }
+            let state = self.components.get_mut(&key).expect("mounted control");
             let result = state.custom.as_mut().expect("custom mount").event(
-                &id,
-                self.focus.as_ref() == Some(&id),
+                key.local_id(),
+                self.focus.as_ref() == Some(&key),
                 &Event::Mouse(mouse),
             );
             if down {
                 if result == Dispatch::Ignored {
-                    return Dispatch::Handled;
+                    return (Dispatch::Handled, None);
                 }
-                self.capture = self.address(&id);
+                self.capture = self.address_key(&key);
             }
             if result != Dispatch::Ignored {
-                return result;
+                return (result, Some(key));
             }
         }
         let target = match mouse.kind {
@@ -1185,35 +1343,36 @@ impl Panel {
             _ => None,
         };
         let Some(target) = target else {
-            return Dispatch::Ignored;
+            return (Dispatch::Ignored, None);
         };
-        let state = self.components.get_mut(&target.id).expect("mounted hit");
+        let state = self.components.get_mut(&target.key).expect("mounted hit");
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 state.offset = state.offset.saturating_sub(3);
                 state.follow_selection = false;
-                return Dispatch::Handled;
+                return (Dispatch::Handled, None);
             }
             MouseEventKind::ScrollDown => {
                 state.offset = state.offset.saturating_add(3).min(target.scroll_limit());
                 state.follow_selection = false;
-                return Dispatch::Handled;
+                return (Dispatch::Handled, None);
             }
             _ => {}
         }
-        self.focus = Some(target.id.clone());
+        let key = target.key.clone();
+        self.focus = Some(key.clone());
         let result = match &mut self.root.find_mut(&state.path).kind {
             Kind::List {
                 selected, items, ..
             } => {
                 let index = target.content_start + usize::from(mouse.row - target.rect.y);
                 let Some(item) = items.get(index) else {
-                    return Dispatch::Handled;
+                    return (Dispatch::Handled, None);
                 };
                 *selected = index;
                 state.follow_selection = true;
                 Dispatch::Event(PanelEvent::Selected {
-                    id: target.id.clone(),
+                    id: key.local_id().to_owned(),
                     index,
                     item: item.id.clone(),
                 })
@@ -1235,47 +1394,57 @@ impl Panel {
             _ => Dispatch::Handled,
         };
         self.follow_focus();
-        result
+        (result, Some(key))
     }
+}
+
+#[derive(Clone, Copy)]
+struct PaintStyle {
+    text: Style,
+    highlight: Option<Style>,
 }
 
 struct Painter<'a, 'frame> {
     frame: &'a mut Frame<'frame>,
     surface: &'a mut dyn FnMut(&str, Rect, &mut Frame<'_>),
-    focus: Option<&'a str>,
+    focus: Option<&'a WidgetKey>,
     theme: &'a Theme,
-    components: &'a mut HashMap<String, ComponentState>,
+    components: &'a mut HashMap<WidgetKey, ComponentState>,
     hits: &'a mut Vec<Hit>,
     measure_epoch: u64,
 }
 
 impl Painter<'_, '_> {
-    fn paint(&mut self, widget: &Widget, bounds: Bounds, clip: Rect, inherited: Style) {
+    fn paint(&mut self, widget: &Widget, bounds: Bounds, clip: Rect, inherited: PaintStyle) {
         let bounds = widget.limit_bounds(bounds);
         let rect = bounds.clip(clip);
         if rect.is_empty() {
             return;
         }
-        let mut style = inherited.patch(self.theme.style(widget.role));
-        if widget
-            .interactive()
-            .is_some_and(|(id, _)| self.focus == Some(id))
-        {
+        let mut style = inherited.text.patch(self.theme.style(widget.role));
+        if widget.key().is_some_and(|key| self.focus == Some(key)) {
             style = style.patch(self.theme.style(Role::Focus));
         }
         let style = style.patch(widget.style);
-        let highlight = widget
+        let child_style = PaintStyle {
+            text: style,
+            highlight: widget
+                .highlight
+                .map(|local| inherited.highlight.unwrap_or_default().patch(local))
+                .or(inherited.highlight),
+        };
+        let highlight = child_style
             .highlight
             .unwrap_or_else(|| self.theme.style(Role::Selection));
         if !matches!(widget.kind, Kind::Popup { .. }) {
             self.frame.buffer_mut().set_style(rect, style);
         }
         match &widget.kind {
-            Kind::Custom { id, kind, .. } => {
-                let state = self.components.get_mut(id).expect("mounted control");
+            Kind::Custom { key, kind, .. } => {
+                let state = self.components.get_mut(key).expect("mounted control");
                 state.visible = true;
                 self.hits.push(Hit {
-                    id: id.clone(),
+                    key: key.clone(),
                     kind: *kind,
                     rect,
                     content_start: 0,
@@ -1285,17 +1454,17 @@ impl Painter<'_, '_> {
                 state.custom.as_mut().expect("custom mount").render(
                     self.frame,
                     ComponentContext {
-                        id,
+                        id: key.local_id(),
                         area: rect,
                         content_offset: bounds.rows_hidden_above(rect),
                         style,
                         highlight,
-                        focused: self.focus == Some(id),
+                        focused: self.focus == Some(key),
                     },
                 );
             }
             Kind::Surface(name) => (self.surface)(name, rect, self.frame),
-            Kind::Bound { body, .. } => self.paint(body, bounds, rect, style),
+            Kind::Bound { body, .. } => self.paint(body, bounds, rect, child_style),
             Kind::Text(text) => {
                 let start = bounds.rows_hidden_above(rect);
                 let row_style = style.patch(text.style);
@@ -1320,22 +1489,43 @@ impl Painter<'_, '_> {
                 children,
                 spacing,
             } => {
+                if !bounds.intrinsic && spacing.measures_cross_axis(*direction) {
+                    spacing.measure_children(
+                        *direction,
+                        children,
+                        bounds.width,
+                        self.components,
+                        self.measure_epoch,
+                    );
+                }
                 for (child, region) in children
                     .iter()
                     .zip(spacing.layout(*direction, children, bounds))
                 {
-                    self.paint(child, region, rect, style);
+                    self.paint(child, region, rect, child_style);
+                }
+            }
+            Kind::Layout { children, layout } => {
+                let placements = layout.arrange(
+                    children,
+                    bounds.width,
+                    (!bounds.intrinsic).then_some(bounds.height),
+                    self.measure_epoch,
+                    self.components,
+                );
+                for (child, placement) in children.iter().zip(placements.iter()) {
+                    self.paint(child, placement.in_bounds(bounds), rect, child_style);
                 }
             }
             Kind::Input {
-                id,
+                key,
                 value,
                 placeholder,
             } => {
-                let state = self.components.get_mut(id).expect("mounted input");
+                let state = self.components.get_mut(key).expect("mounted input");
                 state.visible = true;
                 let cursor = input_cursor(value, state.cursor);
-                let focused = self.focus == Some(id);
+                let focused = self.focus == Some(key);
                 let start = if focused {
                     visible_start(value, cursor, rect.width.into())
                 } else {
@@ -1369,7 +1559,7 @@ impl Painter<'_, '_> {
                     Line::raw(value)
                 };
                 self.hits.push(Hit {
-                    id: id.clone(),
+                    key: key.clone(),
                     kind: Interactive::Input,
                     rect,
                     content_start: start,
@@ -1379,11 +1569,11 @@ impl Painter<'_, '_> {
                 self.line(rect, rect.y, &line, style);
             }
             Kind::List {
-                id,
+                key,
                 items,
                 selected,
             } => {
-                let state = self.components.get_mut(id).expect("mounted list");
+                let state = self.components.get_mut(key).expect("mounted list");
                 state.visible = true;
                 let viewport = usize::from(rect.height);
                 let own_viewport = bounds.height.min(items.len()).max(viewport);
@@ -1394,7 +1584,7 @@ impl Painter<'_, '_> {
                 state.offset = state.offset.min(limit);
                 let start = state.offset.saturating_add(bounds.rows_hidden_above(rect));
                 self.hits.push(Hit {
-                    id: id.clone(),
+                    key: key.clone(),
                     kind: Interactive::List,
                     rect,
                     content_start: start,
@@ -1415,15 +1605,15 @@ impl Painter<'_, '_> {
                     self.line(rect, row, &item.label, row_style);
                 }
             }
-            Kind::Scroll { id, content } => {
+            Kind::Scroll { key, content } => {
                 let viewport = usize::from(rect.height);
                 // Measure before the scroll bounds and every intrinsic row
                 // below them are computed, and only when the tree or the width
                 // changed since the rows in the widgets were measured.
-                let measured_at = self.components.get(id).and_then(|state| state.measured_at);
+                let measured_at = self.components.get(key).and_then(|state| state.measured_at);
                 if measured_at != Some((self.measure_epoch, rect.width)) {
-                    content.measure_rows(rect.width, self.components);
-                    if let Some(state) = self.components.get_mut(id) {
+                    content.measure_rows(rect.width, self.components, self.measure_epoch);
+                    if let Some(state) = self.components.get_mut(key) {
                         state.measured_at = Some((self.measure_epoch, rect.width));
                     }
                 }
@@ -1434,7 +1624,7 @@ impl Painter<'_, '_> {
                     intrinsic: true,
                     ..Bounds::from_rect(rect)
                 };
-                let scroll = &self.components[id];
+                let scroll = &self.components[key];
                 let mut offset = scroll.offset.min(content_height - viewport);
                 if scroll.follow_selection
                     && let Some(focus) = self.focus
@@ -1447,19 +1637,19 @@ impl Painter<'_, '_> {
                 {
                     offset = reveal_row(offset, row, viewport);
                 }
-                let state = self.components.get_mut(id).expect("mounted scroll");
+                let state = self.components.get_mut(key).expect("mounted scroll");
                 state.visible = true;
                 state.offset = offset;
                 self.hits.push(Hit {
-                    id: id.clone(),
+                    key: key.clone(),
                     kind: Interactive::Scroll,
                     rect,
                     content_start: offset,
                     viewport,
                     content_length: content_height,
                 });
-                content_bounds.y = i64::from(rect.y) - as_offset(offset);
-                self.paint(content, content_bounds, rect, style);
+                content_bounds.y = i128::from(rect.y) - as_offset(offset);
+                self.paint(content, content_bounds, rect, child_style);
             }
             Kind::Popup {
                 title,
@@ -1478,10 +1668,11 @@ impl Painter<'_, '_> {
                 // Keep popup border styling on the frame and title without bleeding its
                 // foreground color into child input/list content.
                 let body_style = Style {
-                    fg: inherited.fg,
+                    fg: inherited.text.fg,
                     ..style
                 };
                 let border = inherited
+                    .text
                     .patch(self.theme.style(Role::Border))
                     .patch(widget.style);
                 let block = Block::bordered()
@@ -1492,7 +1683,15 @@ impl Painter<'_, '_> {
                 let inside = block.inner(popup);
                 self.frame.render_widget(Clear, popup);
                 self.frame.render_widget(block, popup);
-                self.paint(body, Bounds::from_rect(inside), inside, body_style);
+                self.paint(
+                    body,
+                    Bounds::from_rect(inside),
+                    inside,
+                    PaintStyle {
+                        text: body_style,
+                        ..child_style
+                    },
+                );
             }
         }
     }

@@ -1,12 +1,156 @@
 //! Cell allocation shared by ordinary containers and scrollable documents.
 
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, atomic::Ordering},
+};
 
 use ratatui::widgets::Padding;
 
 use super::{
-    Align, Bounds, ComponentState, Direction, Justify, Kind, Size, Widget, as_offset, reveal_row,
+    Align, Bounds, ComponentState, Direction, Justify, Kind, Size, Widget, WidgetKey, as_offset,
+    reveal_row,
 };
+
+/// A child's placement in cells, relative to the origin of its custom layout.
+/// Vertical positions and heights can extend beyond the terminal's row range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutRect {
+    pub x: u16,
+    pub y: usize,
+    pub width: u16,
+    pub height: usize,
+}
+
+impl LayoutRect {
+    pub const fn new(x: u16, y: usize, width: u16, height: usize) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn width_in(self, parent: u16) -> u16 {
+        self.width.min(parent.saturating_sub(self.x))
+    }
+
+    pub(super) fn in_bounds(self, parent: Bounds) -> Bounds {
+        Bounds {
+            x: parent.x.saturating_add(self.x),
+            y: parent.y.saturating_add(as_offset(self.y)),
+            width: self.width_in(parent.width),
+            height: self.height.min(parent.height.saturating_sub(self.y)),
+            ..parent
+        }
+    }
+}
+
+/// The space and child measurements available to a [`Widget::custom_layout`] callback.
+pub struct LayoutContext<'a> {
+    pub width: u16,
+    /// `None` when measuring natural height, for example in vertical scroll content.
+    pub height: Option<usize>,
+    pub child_count: usize,
+    measure: &'a mut dyn FnMut(usize, u16) -> Option<usize>,
+}
+
+impl LayoutContext<'_> {
+    /// The child's natural height at the proposed width, including its height
+    /// limits. Returns `None` if the child index is out of range.
+    pub fn rows_for(&mut self, child: usize, width: u16) -> Option<usize> {
+        (self.measure)(child, width)
+    }
+}
+
+type PlaceChildren = dyn Fn(&mut LayoutContext<'_>) -> Vec<LayoutRect> + Send + Sync;
+
+pub(super) struct CustomLayout {
+    place: Box<PlaceChildren>,
+    cache: Mutex<Option<CachedPlacement>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlacementSize {
+    width: u16,
+    height: Option<usize>,
+}
+
+struct CachedPlacement {
+    size: PlacementSize,
+    epoch: u64,
+    rects: Arc<[LayoutRect]>,
+}
+
+impl CustomLayout {
+    pub(super) fn arrange(
+        &self,
+        children: &[Widget],
+        width: u16,
+        height: Option<usize>,
+        epoch: u64,
+        components: &mut HashMap<WidgetKey, ComponentState>,
+    ) -> Arc<[LayoutRect]> {
+        let size = PlacementSize { width, height };
+        if let Some(cached) = self.cache.lock().unwrap().as_ref()
+            && cached.size == size
+            && cached.epoch == epoch
+        {
+            return Arc::clone(&cached.rects);
+        }
+
+        let mut measured_widths = vec![None; children.len()];
+        let mut measure = |index: usize, width| {
+            let child = children.get(index)?;
+            if measured_widths[index] != Some(width) {
+                child.measure_rows(width, components, epoch);
+                measured_widths[index] = Some(width);
+            }
+            Some(child.natural_height())
+        };
+        let mut rects = (self.place)(&mut LayoutContext {
+            width,
+            height,
+            child_count: children.len(),
+            measure: &mut measure,
+        });
+        rects.truncate(children.len());
+        for (index, rect) in rects.iter_mut().enumerate() {
+            rect.width = rect.width_in(width);
+            if rect.width != 0 && rect.height != 0 {
+                // A width probe can differ from the final allocation. Reserve
+                // and paint the subtree using the width it actually receives.
+                measure(index, rect.width);
+            }
+        }
+        let rects: Arc<[_]> = rects.into();
+        *self.cache.lock().unwrap() = Some(CachedPlacement {
+            size,
+            epoch,
+            rects: Arc::clone(&rects),
+        });
+        rects
+    }
+
+    fn intrinsic_rect(&self, width: u16, index: usize) -> Option<LayoutRect> {
+        let cache = self.cache.lock().unwrap();
+        let measured = cache.as_ref()?;
+        if measured.size.width != width || measured.size.height.is_some() {
+            return None;
+        }
+        measured.rects.get(index).copied()
+    }
+
+    pub(super) fn natural_height(rects: &[LayoutRect]) -> usize {
+        rects
+            .iter()
+            .filter(|rect| rect.width != 0 && rect.height != 0)
+            .map(|rect| rect.y.saturating_add(rect.height))
+            .max()
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
@@ -35,6 +179,31 @@ pub(super) struct Spacing {
 }
 
 impl Widget {
+    /// Place children at positions chosen by an application callback.
+    ///
+    /// Return one rectangle per child in child order. Omit a trailing rectangle
+    /// or use an empty rectangle to hide a child without unmounting it. Later
+    /// children paint on top and take pointer hits first when they overlap.
+    /// The panel clips each placement to the layout and its visible ancestors.
+    ///
+    /// Inside a scroll region the callback gets no finite height. The bottom
+    /// of its last occupied row supplies the natural height. The same logical
+    /// placements drive painting and focus reveal. Use [`LayoutContext::rows_for`]
+    /// to place children based on their height at the width you assign them.
+    /// The callback runs during layout and must stay cheap and free of side effects.
+    pub fn custom_layout(
+        children: Vec<Self>,
+        place: impl Fn(&mut LayoutContext<'_>) -> Vec<LayoutRect> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(Kind::Layout {
+            children,
+            layout: CustomLayout {
+                place: Box::new(place),
+                cache: Mutex::default(),
+            },
+        })
+    }
+
     /// Request a minimum width in a row, subject to the available space.
     pub fn min_width(mut self, cells: u16) -> Self {
         self.width.min = cells;
@@ -95,21 +264,14 @@ impl Widget {
     }
 
     pub(super) fn natural_height(&self) -> usize {
+        let reported = self.reported_rows.load(Ordering::Acquire);
+        if reported != 0 {
+            return self.height.constrain(reported);
+        }
         let rows = match &self.kind {
-            Kind::Text(text) => {
-                let wrapped = self.reported_rows.load(Ordering::Acquire);
-                if self.wrap && wrapped > 0 {
-                    wrapped
-                } else {
-                    text.height()
-                }
-            }
-            Kind::Input { .. } => 1,
-            // A widget measured for a wider layout reports the rows it painted
-            // or one row until the scroll region measures it.
-            Kind::Surface(_) | Kind::Custom { .. } => {
-                self.reported_rows.load(Ordering::Acquire).max(1)
-            }
+            Kind::Text(text) => text.height(),
+            Kind::Input { .. } | Kind::Surface(_) | Kind::Custom { .. } => 1,
+            Kind::Layout { .. } => 0,
             Kind::Bound { body, .. } => body.natural_height(),
             Kind::Container {
                 direction,
@@ -142,7 +304,9 @@ impl Widget {
     fn intrinsic_height(&self) -> usize {
         self.height.constrain(match (&self.size, &self.kind) {
             (Size::Fixed(cells), _) => usize::from(*cells),
-            (Size::Auto, Kind::Bound { body, .. }) => body.intrinsic_height(),
+            (Size::Auto, Kind::Bound { body, .. }) if self.rows_for.is_none() => {
+                body.intrinsic_height()
+            }
             _ => self.natural_height(),
         })
     }
@@ -196,14 +360,20 @@ impl Widget {
                     children,
                     spacing,
                 } => spacing.layout(*direction, children, bounds).nth(index)?,
+                Kind::Layout { layout, .. } => layout
+                    .intrinsic_rect(bounds.width, index)?
+                    .in_bounds(bounds),
                 Kind::Bound { .. } => bounds,
+                // A nested scroll reveals its own focused child after the
+                // enclosing viewport has brought that scroll onto the screen.
+                Kind::Scroll { .. } => return usize::try_from(bounds.y).ok(),
                 _ => return None,
             };
             return self.children()[index].focus_row(rest, region, state);
         }
         let start = usize::try_from(bounds.y).ok()?;
         match &self.kind {
-            Kind::Input { .. } | Kind::Custom { .. } => Some(start),
+            Kind::Input { .. } | Kind::Custom { .. } | Kind::Scroll { .. } => Some(start),
             Kind::List {
                 selected, items, ..
             } if state.follow_selection && !items.is_empty() => {
@@ -264,16 +434,27 @@ struct CachedLayout {
 }
 
 impl Spacing {
-    /// Widths the children will actually receive during painting.
-    ///
-    /// Measurement must use these widths rather than the container's full
-    /// width, otherwise a wrapped child in a row reserves too few rows.
-    pub(super) fn child_widths(
+    pub(super) fn measures_cross_axis(&self, direction: Direction) -> bool {
+        matches!(direction, Direction::Horizontal) && self.cross != Align::Stretch
+    }
+
+    pub(super) fn measure_children(
         &self,
         direction: Direction,
         children: &[Widget],
         width: u16,
-    ) -> Vec<u16> {
+        components: &mut HashMap<WidgetKey, ComponentState>,
+        epoch: u64,
+    ) {
+        let widths = self.child_widths(direction, children, width);
+        for (child, width) in children.iter().zip(widths) {
+            child.measure_rows(width, components, epoch);
+        }
+    }
+
+    /// Measure at the widths used for painting so a wrapped child reserves
+    /// enough rows even when it receives only part of a row's width.
+    fn child_widths(&self, direction: Direction, children: &[Widget], width: u16) -> Vec<u16> {
         let width = width
             .saturating_sub(self.padding.left)
             .saturating_sub(self.padding.right);
@@ -333,8 +514,11 @@ impl Spacing {
         let cross = self.cross;
         // Whatever fixed children leave over is spread by `main`: a share in
         // front, or an extra slice between each pair.
-        let leftover = capacity
-            .saturating_sub(lengths.iter().sum::<usize>() + gap * lengths.len().saturating_sub(1));
+        let occupied = lengths.iter().copied().fold(
+            gap.saturating_mul(lengths.len().saturating_sub(1)),
+            usize::saturating_add,
+        );
+        let leftover = capacity.saturating_sub(occupied);
         let (start, extra) = match self.main {
             Justify::Start => (0, 0),
             Justify::Center => (leftover / 2, 0),
@@ -361,7 +545,7 @@ impl Spacing {
                     } else {
                         // A placed child keeps the rows it needs; the room the
                         // row has left decides where those rows start.
-                        let rows = children[index].intrinsic_height().min(bounds.height);
+                        let rows = children[index].natural_height().min(bounds.height);
                         let room = bounds.height.saturating_sub(rows);
                         let offset = match cross {
                             Align::Start => 0,
@@ -402,8 +586,11 @@ impl Spacing {
         // Children with a shrink weight give up the shortfall before the rest
         // is clipped in order, each keeping its own minimum.
         let gaps = children.len().saturating_sub(1);
-        let requested: usize = slots.iter().map(|slot| slot.length).sum();
-        let deficit = (requested + usize::from(self.gap) * gaps).saturating_sub(capacity);
+        let requested = slots.iter().map(|slot| slot.length).fold(
+            usize::from(self.gap).saturating_mul(gaps),
+            usize::saturating_add,
+        );
+        let deficit = requested.saturating_sub(capacity);
         let shares: u64 = slots
             .iter()
             .map(|slot| slot.shrink * slot.length as u64)
