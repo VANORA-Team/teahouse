@@ -53,8 +53,9 @@ cargo run --locked --example notebook
 Use End to jump to the last of a million generated entries. Tab switches
 between the list and a multiline scratch editor. Enter inserts a line break,
 Shift+arrows select text, Ctrl+arrows move by word, Ctrl+Backspace and
-Ctrl+Delete remove one, and Ctrl+Z and Ctrl+Y undo and redo edits. F1 opens
-help. Esc dismisses help or exits. The draft stays in memory only.
+Ctrl+Delete remove one, and Ctrl+Z and Ctrl+Y undo and redo edits. F2 toggles a
+filter while keeping the selected entry when it still matches. F3 follows the
+last row. F1 opens help. Esc dismisses help or exits.
 
 ## Compose panes
 
@@ -99,15 +100,16 @@ The fence renderer also frames a block a host keeps: `open`, `close` and `code`
 return the rows of a border or a rail, while `None` keeps the plain block. A
 fence that is still streaming gets its opening row and no closing one yet.
 
-`MarkdownOptions` carries the choices a host makes without changing styles: the
-bullet character, OSC 8 hyperlinks for plain http(s) destinations, and a boxed
-table instead of separator rows. `render_with_options` reads them.
+`MarkdownOptions` controls bullets, wrapping, block spacing, and table borders.
+With `hyperlinks` enabled, `Rendered::protocol_lines` attaches OSC 8 sequences
+for a protocol-aware painter. The ordinary rows contain readable link labels.
+`render_with_options` reads these options alongside `MarkdownStyle`.
 
 `markdown::render` returns the rows together with a `SourceRow` for each: the
 bytes of the source it came from, whether it continues a wrapped block, and
-whether it shows source as written. `Rendered::source_of` turns a range of rows
-back into the Markdown the author wrote, which is what copying a selection as
-source needs.
+whether it shows source as written. Each `RowMapping` records copyable display
+columns and the bytes they came from. `Rendered::source_of` reads the Markdown
+for a row range.
 
 ```rust
 use teahouse::markdown::{MarkdownOptions, MarkdownState, TableStyle, render_stateful};
@@ -118,13 +120,12 @@ let first = render_stateful(
     40,
     &style,
     &fences,
-    MarkdownOptions { bullet: '-', hyperlinks: true, table: TableStyle::Box },
+    MarkdownOptions { bullet: '-', table: TableStyle::Box, ..Default::default() },
     &mut state,
     true,
 );
-// The rows before the cut do not depend on the text after it: feed the rest
-// with the same state, and re-render from the start when it reports a late
-// reference definition.
+// Feed the rest from the reported cut. Re-render the source if its
+// reference definitions change.
 ```
 
 `render_stateful` stops at the first cut (the end of a blank line, or a code
@@ -147,11 +148,9 @@ quits.
 cargo run --locked --example layout
 ```
 
-`layout` switches between five variants: children placed by `align` in a tall
-row, fixed children spread by `justify`, three children sharing a short row with
-and without `shrink`, a paragraph wrapped by `wrap`, and a surface whose
-`rows_for` reservation matches the rows it paints. Press 1–5 to switch and Esc
-to quit.
+`layout` demonstrates alignment, spacing, shrink, wrapping and measured
+surfaces. Mode 6 uses a custom layout to rearrange two scoped editors as the
+terminal changes width. Press 1–6 to switch and Esc to quit.
 
 ## Try the completion list
 
@@ -173,8 +172,19 @@ cargo run --locked --example editor
 `editor` keeps the draft in an `Editor` and paints it itself: a gutter with line
 numbers, the selected bytes reversed, the caret where the terminal cursor goes,
 and a status row built from `caret`, `selection`, `can_undo` and `can_redo`. The
-application hands the editor the keys directly, so one buffer feeds both the
-editing and the painting.
+application hands the editor the keys directly. Use `EditorBuffer` and
+`EditorView` separately when several views share the same draft or when the
+application supplies its own navigation and painting.
+
+## Pause a question
+
+```sh
+cargo run --locked --example pausable_question
+```
+
+F2 pauses the question so you can edit the report scratchpad. F2 again restores
+the choice, draft and active field, along with undo and redo. Use Tab to move
+between fields and F3 to submit the answer. Esc quits.
 
 ## Stream a document
 
@@ -196,44 +206,26 @@ let rows = document.rows(40);
 cargo run --locked --example document
 ```
 
-`document` appends a block every few hundred milliseconds from a worker and
-paints only the window the reader sees, so the tail never costs a layout. Page
-Up and Page Down move the window and reaching the bottom follows the newest
-block again; the status row reports the block count and the offset. Esc quits.
+`document` streams into an open Markdown block and paints the visible window.
+Page Up and Page Down move the window. Returning to the bottom follows the
+latest content. Resizing while scrolled up restores the reading position. Esc
+quits.
 
-`replace` swaps a block's source and `block_rows` hands back one block's cached
-rows, which is what a viewport needs to paint or scroll a single block again.
-`rows_from` returns one window of rows and stops laying out at its end, so a
-long document paints without touching the tail; `line_count` and `row_of_block`
-give the geometry a scrollbar or an anchor needs. A width change re-renders
-every block; nothing else does. `with_cache_limit` bounds the rows kept between
-calls: the blocks a call lays out stay, and the least recently used ones go
-first. Viewport and single-row reads do not pin the geometry-only prefix before
-them; full-document operations such as `rows`, `line_count` and `find` may still
-exceed the budget for their call. `row_text` reads one painted row back as plain text, which is what a copy
-or a diagnostic shows, and `find` returns the rows that contain a needle without
-case, paying for the whole document because search reads every row;
-`find_from` and `find_before` step through those matches and wrap at the ends.
-`link_at`
-finds the link destination painted under a row and display column, whichever
-block owns that row, and `link_at_screen` does the same for a click in a scrolled
-window.
-`source_of`
-turns a row range back into the source behind it, keeping the Markdown markers a
-selection was written with, so copying a visible range yields text a user can
-paste back.
+`rows_from` returns a window and stops measuring at its end. `line_count` and
+`row_of_block` report geometry. `with_cache_limit` bounds the rendered rows
+retained between calls. Evicted blocks keep their measurements, and a call that
+reads rows rebuilds their rendered data on demand. A whole-document `rows`
+call returns all rows, even with a small retention limit. `anchor_at` and
+`resolve_anchor` restore a reading position by block key and source position.
+`find` reports the rendered rows containing a string, and `link_at_screen`
+resolves the target at a click in a scrolled window.
 
-`Selection::new(row, column)` and `extend` name the two ends of what a reader
-dragged, and `text` copies it through `row_text`: the first row runs from the
-anchor character column, the rows between come whole, the last stops at the
-cursor, a column past a short line clamps, and the same range drawn backwards
-copies the same text. Endpoints inside a grapheme expand to its complete
-boundary, so a copy never splits a cluster. `source` copies the same rows as
-Markdown instead, markers intact. Because a selection names rows rather than the
-window that showed them, it survives scrolling and re-layout. `spans` gives the
-character columns it covers in each row, and `paint` translates them to display
-cells in a buffer for the window and offset a scrolled caller already tracks,
-clipping to the window's rectangle.
+`Selection::from_document` and `extend_in_document` take a row and display-cell
+column and preserve the selected source through scrolling and reflow. `text`
+copies complete graphemes, restores whitespace at soft wraps and omits
+decorated columns. `source` reads the Markdown behind the selection. Replacing
+a selected block invalidates the range. `paint` clips the highlight to the
+current viewport. Use `Selection::new` and `extend` for a fixed row layout.
 
 ```sh
 cargo run --locked --example selection
@@ -271,24 +263,10 @@ TTY in the loop.
 cargo test --release --locked -p teahouse --test perf_bench -- --ignored --nocapture --test-threads=1
 ```
 
-The ignored benchmark lays out 2000 Markdown blocks at width 120 and prints the
-best and mean of seven rounds per case, each round repeating the setup its unit
-of work needs so a cached call from an earlier round cannot look cheap. On one
-machine it reported 22000 rows and:
-
-| workload | best |
-| --- | --- |
-| build and lay out 2000 blocks | 53 ms |
-| build a document, paint its first window | 0.49 ms |
-| width change relayout | 51 ms |
-| append one block, repaint every row | 0.01 ms |
-| replace one block, repaint every row | 0.03 ms |
-| scroll one window down | 0.11 ms |
-| copy a 40-row selection | 0.05 ms |
-
-The first window of a document costs a thousandth of a full layout because
-`rows_from` stops at the window, and a later append or replace costs a thousandth
-because every other block keeps its rows.
+The ignored benchmark reports retained rows and timing for 2,000 Markdown
+blocks at width 120, including deep scrolling with a row budget, search,
+resize and selection. It also measures geometry for a tail append to an
+evicted 20,000-line fence.
 
 ## Bind a view to a value
 
@@ -391,7 +369,8 @@ let status = Widget::reactive(move || {
 
 - Enter a `TerminalSession` with `TerminalOptions`. `ScreenMode::Fullscreen` uses
   the alternate screen and mouse reporting. `ScreenMode::Regular` uses the main
-  screen, where the terminal owns native selection and scrollback.
+  screen, where the terminal owns native selection and scrollback. A resize
+  normally clears the main-screen scrollback before redrawing.
 - Build a `TerminalRuntime` and `TerminalEvents` for the session. Apply batches
   from `TerminalEvents::drain` and wait on `TerminalEvents::notified` alongside
   application events and the next `FrameClock` deadline. A dirty frame is eligible

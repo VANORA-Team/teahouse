@@ -65,8 +65,31 @@ key to the host, which is what the panel tests fix.
 share of the space, and `shrink` for how much it gives up when space runs short.
 `wrap` breaks a child's rows at the width it gets, `align` and `justify` place
 children that do not stretch, and `focus_group` keeps Tab inside a subtree.
-`examples/layout.rs` shows the combinations; `examples/panes.rs` moves the same
-editor between two arrangements without losing its draft.
+`Widget::custom_layout` receives a `LayoutContext` with the available space and
+the children's row measurements at widths the host chooses. Return one
+`LayoutRect` per child. The panel clips drawing and hit testing to the assigned
+rectangles and reveals the focused child in a scroll region.
+
+Assign a `key_scope` to each reusable group that uses local IDs. The full
+`WidgetKey` stays the same when layout moves the group. Use `Panel::focus_key`
+and `Panel::address_key` to find a particular instance, and `route_with_key`
+when an event handler needs the full key alongside the local ID. Mode 6 of
+[`layout`](../examples/layout.rs) shows two editors with the same local ID.
+
+## Use an editor or list outside a panel
+
+`EditorBuffer` owns the draft and editing history. `EditorView` supplies caret,
+selection and scrolling state and edits a shared buffer through the same
+operations used by the default `Editor`. Use `EditorLayout` directly if the
+application already owns its draft and needs wrapped rows and caret coordinates.
+[`editor`](../examples/editor.rs) draws its own editor.
+
+`VirtualList::with_index` takes a stable item ID resolver. Publish filtered or
+reordered data with `replace_source` to retain the selected item and the
+window's first item when they survive. Render and navigate the list using
+`visible_rows`, `move_selection`, `scroll_rows` and `follow_bottom`.
+[`notebook`](../examples/notebook.rs) uses these operations over a generated
+million-entry list.
 
 ## Replace the Markdown typesetting
 
@@ -75,54 +98,55 @@ range behind every row and whether a row is a wrapped continuation or verbatim
 code. `Rendered::source_of` turns a row range back into source, and
 `Rendered::link_at` maps a row and display-cell column to the link destination
 painted there, which is what a click needs. `Document::link_at` does the same
-across blocks, including links in table cells.
+across blocks, including links in table cells. Each `RowMapping` records the
+source bytes and copyability of its visible columns and any whitespace omitted
+when wrapping. `Rendered::copy_row` applies that mapping to a column range.
 
-`MarkdownOptions` carries the choices a host makes without changing styles: a
-`bullet` character, `hyperlinks` wrapping each label in OSC 8 for plain
-`http(s)` destinations only, and `table` choosing `TableStyle::Separators`
-(runs between cells, no outer border, the default) or `TableStyle::Box`
-(edges and rules). `render_with_options` takes them.
+Use `MarkdownOptions` to choose wrapping, block spacing, and boxed or separated
+table cells. `MarkdownStyle` supplies a style per role. Build both with
+`..Default::default()` to customize individual fields. The ordinary rows
+contain readable labels and can be painted by Ratatui. With `hyperlinks`
+enabled, call `Rendered::protocol_lines` when handing rows to a painter that
+understands OSC 8. The protocol conversion accepts HTTP, HTTPS and mailto
+targets. A host that handles mouse clicks can use the typed links directly.
 
-`MarkdownState` carries a streamed document between pieces, and
-`render_stateful` stops at the first cut: the end of a blank line outside a
-fence, or the end of a line inside one. The rows before a cut do not depend on
-the text after it. `StatefulRows` reports how many input lines they cover
-(`used_lines`, `None` when it rendered the rest of the input) and whether the
-piece ended with a newline; `definitions_changed` is the late-definition
-signal. When it is set, a caller that already painted earlier rows re-renders
-from the start, because a link before the definition may now resolve.
-`fence_open` says whether the piece leaves a fence open, and
-`close_open_fence` returns the row a complete document would close it with,
-when the renderer draws one.
+`MarkdownState` carries parser state across pieces. `render_stateful` can stop
+at a stable cut, such as a completed paragraph boundary or a code row inside a
+plain fence. `StatefulRows::used_lines` reports how many source lines were
+consumed, with `None` indicating that rendering reached the end of the input.
+Prepare a `MarkdownSource` once when walking repeated cuts within one input.
+If the reference environment changes, `definitions_changed` tells the host to
+re-render earlier rows from the start of the affected Markdown source. Keep a
+checkpoint before the provisional suffix so it can be re-rendered after an
+append or replacement. `fence_open` and `close_open_fence` report whether the
+document still needs the fence renderer's closing row.
 
 A host that renders fences itself implements `FenceRenderer` and passes it to
 `render_with`; returning `None` falls back to the default. `render` replaces a
 whole fence's rows; `open` and `close` add rows before and after its code, and
 `code` replaces each code row as it is drawn, where highlighting or a rail
-belongs. A fence still streaming has no closing row yet. `MarkdownStyle`
-carries one `Style` per role, so an application keeps its own palette rather
-than adopting a theme. `examples/markdown.rs` replaces one language and leaves
-the rest alone.
+belongs. A fence still streaming has no closing row yet. The
+`markdown::code` module supplies syntax highlighting with a host palette, and
+`MarkdownExtensions` can substitute math or paragraph segments.
+[`markdown`](../examples/markdown.rs) replaces one language and frames another.
 
 ## Paint a long document
 
-`Document` holds text and Markdown blocks, lays each one out once per width and
-keeps its rows in an `Arc`. Pushing or replacing a block re-renders only that
-block; `rows_from` stops at the end of the window, so a viewport never pays for
-the tail; `with_cache_limit` bounds what stays cached between frames, and
-geometry-only prefixes do not pin that budget during deep reads. `row_text`
-reads a painted row back, `find` reports matching rows and `source_of` returns
-the source behind a row range.
+`Document` keeps text or Markdown in keyed blocks. `rows_from` stops measuring
+at the end of the window. `with_cache_limit` bounds retained rendered rows
+between calls, and measurements survive row eviction. Use `append` to update
+an open block and `replace` for a revised source. `anchor_at` and
+`resolve_anchor` preserve a reading position across a change in width.
+[`document`](../examples/document.rs) uses these operations while streaming.
 
-`Selection` names two points in those rows using character columns. `text`
-copies complete graphemes between them through `row_text`, `source` copies the
-same rows as Markdown, `spans` reports the character columns it covers, and
-`paint` translates them to display cells in a buffer for the window and offset
-the viewport already tracks.
-`link_at_screen` turns a click in that window into the destination painted there.
-A selection names rows rather than a window, so scrolling and re-laying out do
-not move it.
-`examples/document.rs` and `examples/selection.rs` cover the two halves.
+Start a resize-safe selection with `Selection::from_document` and move its
+endpoint with `extend_in_document`. Both take display-cell columns. `text`
+keeps hard line breaks, restores whitespace at soft wraps and skips decorated
+columns. `source` reads the corresponding Markdown. A replacement within the
+selected range invalidates the selection. `paint` clips the highlight to the
+current window, and `link_at_screen` resolves a click there. The row-oriented
+`Selection::new` and `extend` remain available for fixed layouts.
+[`selection`](../examples/selection.rs) exercises copy after scroll and resize.
 
 ## Run it
 
