@@ -668,12 +668,16 @@ fn trim_row(mut row: Vec<Glyph<'_>>) -> (Vec<Glyph<'_>>, WrapJoin) {
     (row, removed)
 }
 
-fn carry_style(style: Style) -> Style {
+fn carry_style(mut style: Style) -> Style {
     if style == Style::default() {
-        Style::new().fg(Color::Reset).bg(Color::Reset)
-    } else {
-        style
+        return Style::new().fg(Color::Reset).bg(Color::Reset);
     }
+    // Wrapped text keeps its run style. The carried style also paints generated
+    // padding and rails, where underlines and strikethroughs would extend past the text.
+    style
+        .add_modifier
+        .remove(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
+    style
 }
 
 /// One visual row and the source whitespace removed immediately before it.

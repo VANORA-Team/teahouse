@@ -229,6 +229,63 @@ fn a_link_reports_the_columns_its_label_was_painted_at() {
     );
 }
 
+#[test]
+fn wrapped_link_underlines_stay_on_the_label() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    let style = MarkdownStyle {
+        link: Style::new()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::UNDERLINED),
+        ..MarkdownStyle::default()
+    };
+    let options = MarkdownOptions {
+        hyperlinks: true,
+        quote_rail: true,
+        table: TableStyle::Box,
+        ..MarkdownOptions::default()
+    };
+    let target = "https://example.com";
+    // A list inserts an indentation, a quote repeats its rail, and a table
+    // fills the cell's third col with padding when only one wide glyph fits.
+    for (source, width, fragments) in [
+        (
+            "1. 见[文档](https://example.com)",
+            7,
+            [(0, 5..7), (1, 3..5)],
+        ),
+        ("> [文档](https://example.com)", 4, [(0, 2..4), (1, 2..4)]),
+        (
+            "| [文档](https://example.com) |\n| --- |",
+            7,
+            [(1, 2..4), (2, 2..4)],
+        ),
+    ] {
+        let rendered = render_with_options(source, width, &style, &Plain, options);
+        let lines = rendered.protocol_lines();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+        for (row, label) in fragments {
+            crate::paint::paint_text_line(&mut buffer, 0, &lines[row]);
+            // Each linked wide glyph paints from its first column.
+            let underlined: Vec<_> = (0..width)
+                .filter(|&col| buffer[(col, 0)].modifier.contains(Modifier::UNDERLINED))
+                .collect();
+            assert_eq!(
+                underlined,
+                [label.start],
+                "underline in {source:?}, row {row}"
+            );
+            for col in 0..width {
+                assert_eq!(
+                    rendered.link_at(row, usize::from(col)),
+                    label.contains(&col).then_some(target),
+                    "link target in {source:?}, row {row}, column {col}"
+                );
+            }
+        }
+    }
+}
+
 // The choices the transcript needs: logical rows it wraps itself, headings
 // that keep their markers, and a quote that repeats its bar.
 #[test]
