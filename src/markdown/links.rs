@@ -20,22 +20,56 @@ pub(super) fn parse_reference_definition(line: &str) -> Option<(String, String)>
     if destination.is_empty() {
         return None;
     }
-    let destination = if let Some(rest) = destination.strip_prefix('<') {
-        let end = rest.find('>')?;
-        &rest[..end]
+    let (destination, title) = if let Some(rest) = destination.strip_prefix('<') {
+        rest.split_once('>')?
     } else {
         destination
-            .split(|character: char| character.is_whitespace())
-            .next()
-            .unwrap_or_default()
+            .split_once(char::is_whitespace)
+            .unwrap_or((destination, ""))
     };
-    if destination.is_empty() {
+    // A definition takes no row of its own, so prose that only looks like one, such as
+    // `[Note]: see the log`, would disappear.
+    if destination.is_empty() || !is_link_title(title.trim()) {
         return None;
     }
     Some((
         normalize_reference_label(label),
         unescape_markdown(destination),
     ))
+}
+
+/// Whether `text` is the optional title after a definition's destination.
+fn is_link_title(text: &str) -> bool {
+    text.is_empty()
+        || [('"', '"'), ('\'', '\''), ('(', ')')]
+            .into_iter()
+            .any(|(open, close)| text.len() >= 2 && text.starts_with(open) && text.ends_with(close))
+}
+
+/// The label and the text of a footnote, `[^label]: text`.
+pub(super) fn parse_footnote_definition(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
+        return None;
+    }
+    let (label, text) = rest.strip_prefix("[^")?.split_once("]:")?;
+    let is_label = !label.is_empty()
+        && !label.contains(|character: char| {
+            character.is_whitespace() || matches!(character, '[' | ']')
+        });
+    is_label.then(|| (label, text.trim_start()))
+}
+
+/// What `line` defines for the rest of the document: a link's destination, or a footnote, whose
+/// label keeps its `^` and which leads nowhere.
+pub(super) fn parse_definition(line: &str) -> Option<(String, String)> {
+    match parse_footnote_definition(line) {
+        Some((label, _)) => Some((
+            normalize_reference_label(&format!("^{label}")),
+            String::new(),
+        )),
+        None => parse_reference_definition(line),
+    }
 }
 
 pub(super) fn normalize_reference_label(label: &str) -> String {
@@ -69,7 +103,7 @@ pub(super) fn collect_markdown_references(
             fence = Some((character, minimum_length));
             continue;
         }
-        if let Some((label, destination)) = parse_reference_definition(line) {
+        if let Some((label, destination)) = parse_definition(line) {
             std::sync::Arc::make_mut(&mut layout.references)
                 .entry(label)
                 .or_insert(MarkdownReference { destination });
@@ -77,6 +111,82 @@ pub(super) fn collect_markdown_references(
         }
     }
     definitions
+}
+
+/// Render the link `label` to `href`, with its destination if the reader needs it.
+pub(super) fn render_link(
+    output: &mut Styled,
+    label: &str,
+    href: &str,
+    style: u16,
+    context: &MarkdownInlineContext<'_>,
+) {
+    let options = context.renderer.options;
+    if !options.static_page || terminal_hyperlink_target(href).is_some() {
+        let rendered_label = render::render_inline(label, style | INLINE_LINK, context);
+        push_inline_link(output, rendered_label, label, href, style, context);
+        return;
+    }
+    // Nothing opens this destination, so the label must not look like a link. It names the place
+    // instead: a section by its title, and a file by its path.
+    let destination = match href.strip_prefix('#') {
+        Some(section) if section_slug(label) == section.to_lowercase() => None,
+        Some(section) => Some(format!("§ {}", section.replace('-', " "))),
+        None if label == href => {
+            output.extend(render::render_inline(
+                label,
+                style | INLINE_LINK_URL,
+                context,
+            ));
+            return;
+        }
+        None => options.show_link_destination.then(|| href.to_owned()),
+    };
+    output.extend(render::render_inline(label, style, context));
+    if let Some(destination) = destination {
+        output.push(style, " (", context);
+        output.push(style | INLINE_LINK_URL, &destination, context);
+        output.push(style, ")", context);
+    }
+}
+
+/// The fragment that addresses the heading `title`, as GitHub and most other hosts write it.
+fn section_slug(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter_map(|character| match character {
+            ' ' => Some('-'),
+            '-' | '_' => Some(character),
+            character => character.is_alphanumeric().then_some(character),
+        })
+        .collect()
+}
+
+/// The parts of an HTML link at the start of `text`: its length, its destination, which an
+/// anchor lacks, and its label.
+pub(super) fn parse_html_link(text: &str) -> Option<(usize, Option<&str>, &str)> {
+    let after_name = text.strip_prefix("<a")?;
+    if !after_name.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (attributes, rest) = after_name.split_once('>')?;
+    let label_end = rest.find("</a>")?;
+    let destination = attributes.split_once("href=").and_then(|(_, value)| {
+        let quote = value.chars().next()?;
+        if matches!(quote, '"' | '\'') {
+            value[1..].split(quote).next()
+        } else {
+            value.split(char::is_whitespace).next()
+        }
+    });
+    let length = text.len() - rest.len() + label_end + "</a>".len();
+    Some((
+        length,
+        destination.filter(|href| !href.is_empty()),
+        &rest[..label_end],
+    ))
 }
 
 pub(super) fn push_inline_link(

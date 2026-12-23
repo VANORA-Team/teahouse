@@ -123,6 +123,10 @@ pub struct MarkdownOptions {
     pub show_link_destination: bool,
     /// Preserve the source of an image instead of displaying only its alt text.
     pub image_source: bool,
+    /// Whether the page only shows the document, as most terminals do: nothing jumps to a
+    /// section, opens a file or folds a `<details>` block. Such links then read as text that
+    /// names their target, and a `<details>` block shows its summary above its content.
+    pub static_page: bool,
 }
 
 /// How a rendered table separates its cells.
@@ -153,6 +157,7 @@ impl Default for MarkdownOptions {
             heading_marker_min: usize::MAX,
             show_link_destination: false,
             image_source: false,
+            static_page: false,
         }
     }
 }
@@ -619,8 +624,7 @@ impl<'a> MarkdownSource<'a> {
             .skip(first_line)
             .filter(|(_, defined)| **defined)
         {
-            if let Some((label, destination)) = links::parse_reference_definition(self.lines[index])
-            {
+            if let Some((label, destination)) = links::parse_definition(self.lines[index]) {
                 std::sync::Arc::make_mut(&mut state.consumed_references)
                     .entry(label)
                     .or_insert(MarkdownReference { destination });

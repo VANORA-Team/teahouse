@@ -90,6 +90,62 @@ fn a_reference_link_resolves_and_its_definition_takes_no_row() {
     assert!(image.links.is_empty(), "an image fetches nothing to open");
 }
 
+// A footnote's text, and prose that starts like a definition, once vanished with the
+// definitions of links.
+#[test]
+fn footnotes_and_prose_that_looks_like_a_definition_keep_their_text() {
+    let source = "Fast[^1] and safe[^why][^1], not [^this].\n\n[Note]: see the log first\n\n[^1]: Measured on *one* machine.\n[^why]: No `unsafe` code.\n";
+    assert_eq!(
+        rows(source, 80),
+        [
+            "Fast[1] and safe[why][1], not [^this].",
+            "",
+            "[Note]: see the log first",
+            "",
+            "[1] Measured on one machine.",
+            "[why] No unsafe code.",
+        ]
+    );
+}
+
+// Nothing on a static page jumps to a section, opens a file or folds a block, so those
+// elements read as text that says where to look.
+#[test]
+fn a_static_page_names_the_targets_it_cannot_open() {
+    let style = MarkdownStyle::default();
+    let options = MarkdownOptions {
+        static_page: true,
+        show_link_destination: true,
+        hyperlinks: true,
+        ..MarkdownOptions::default()
+    };
+    let source = "[Host policy](#host-policy), [below](#host-policy), [the parser](src/parse.rs), \
+         [src/a.rs](src/a.rs), [site](https://example.com) and <a href=\"https://b.example\">B</a><a id=\"x\"></a>\n\n\
+         <details>\n<summary><b>Full log</b></summary>\n\nIt *passed*.\n\n</details>\n\nDone.\n";
+    let rendered = render_with_options(source, 200, &style, &Plain, options);
+    let shown: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        [
+            "Host policy, below (§ host policy), the parser (src/parse.rs), src/a.rs, site and B",
+            "",
+            "▾ Full log",
+            "",
+            "It passed.",
+            "",
+            "Done.",
+        ]
+    );
+    assert_eq!(
+        rendered
+            .links
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect::<Vec<_>>(),
+        ["https://example.com", "https://b.example"]
+    );
+}
+
 #[test]
 fn definitions_inside_fences_do_not_resolve_external_links() {
     let style = MarkdownStyle::default();

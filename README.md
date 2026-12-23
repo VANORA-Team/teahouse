@@ -103,6 +103,8 @@ fence that is still streaming gets its opening row and no closing one yet.
 `MarkdownOptions` controls bullets, wrapping, block spacing, and table borders.
 With `hyperlinks` enabled, `Rendered::protocol_lines` attaches OSC 8 sequences
 for a protocol-aware painter. The ordinary rows contain readable link labels.
+Set `static_page` when the reader cannot jump to a section, open a file or fold
+a `<details>` block. Those elements then read as text that names their target.
 `render_with_options` reads these options alongside `MarkdownStyle`.
 
 `markdown::render` returns the rows together with a `SourceRow` for each: the

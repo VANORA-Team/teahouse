@@ -3,8 +3,9 @@
 use super::code::{is_closing_fence, is_partial_closing_fence_prefix, parse_markdown_fence};
 use super::links::{
     find_codespan, find_markdown_closing_delimiter, is_markdown_escapable, is_markdown_image_start,
-    normalize_reference_label, parse_markdown_autolink, parse_markdown_bare_autolink,
-    parse_markdown_link, parse_markdown_reference_link, push_inline_link,
+    normalize_reference_label, parse_footnote_definition, parse_html_link, parse_markdown_autolink,
+    parse_markdown_bare_autolink, parse_markdown_link, parse_markdown_reference_link,
+    push_inline_link, render_link,
 };
 use super::math::{LatexSpan, parse_latex_block, parse_latex_span};
 use super::table::{parse_markdown_table, render_markdown_table};
@@ -215,14 +216,48 @@ pub(super) fn append_layout(
             while end_index + 1 < lines.len() && !lines[end_index + 1].trim().is_empty() {
                 end_index += 1;
             }
+            let mut summary = options.static_page.then(DetailsSummary::default);
+            let mut shown = false;
             for line_index in index..=end_index {
                 rows.current = source.source_range(line_index, line_index);
-                let row = render_literal_html(lines[line_index], source.text);
+                let line = lines[line_index];
+                let row = summary
+                    .as_mut()
+                    .and_then(|summary| {
+                        summary.render(line, &MarkdownInlineContext::layout(layout, source))
+                    })
+                    .unwrap_or_else(|| render_literal_html(line, source.text));
                 if !row.is_empty() {
+                    shown = true;
                     rows.push(row, line_index + 1 < lines.len());
                 }
             }
             index = end_index + 1;
+            // A block that shows nothing, such as `</details>`, leaves no gap either.
+            if options.static_page && !shown && lines.get(index).is_some_and(|line| line.is_empty())
+            {
+                index += 1;
+            }
+            continue;
+        }
+
+        if let Some((label, text)) = parse_footnote_definition(line) {
+            block_spacing(rows, &mut last_was_paragraph);
+            layout.lists.clear();
+            let context = MarkdownInlineContext::layout(layout, source);
+            let mut rendered = Styled::default();
+            let marker = line.trim_start();
+            rendered.push_source(
+                INLINE_LINK_URL,
+                &format!("[{label}]"),
+                &marker[..label.len() + "[^]:".len()],
+                &context,
+            );
+            rendered.push(INLINE_TEXT, " ", &context);
+            rendered.extend(render_inline(text, INLINE_TEXT, &context));
+            rows.wrap_current = true;
+            push_inline_rows(rows, rendered.spans, has_newline);
+            index += 1;
             continue;
         }
 
@@ -536,6 +571,67 @@ fn is_markdown_html_block_start(line: &str) -> bool {
             | "track"
             | "ul"
     )
+}
+
+/// The tags of a `<details>` block on a page that cannot fold it: the summary becomes a title
+/// above the content, which is always shown.
+#[derive(Default)]
+struct DetailsSummary {
+    /// Whether the lines are inside `<summary>`, and whether its marker was drawn.
+    open: Option<bool>,
+}
+
+impl DetailsSummary {
+    /// The row for `line`, or `None` if it has none of these tags and is outside the summary.
+    fn render(&mut self, line: &str, context: &MarkdownInlineContext<'_>) -> Option<Row> {
+        let mut row = Styled::default();
+        let mut rest = line.trim();
+        let mut handled = self.open.is_some();
+        while !rest.is_empty() {
+            let Some(start) = rest.find('<') else {
+                self.push_text(&mut row, rest, context);
+                break;
+            };
+            let Some(length) = rest[start..].find('>') else {
+                self.push_text(&mut row, rest, context);
+                break;
+            };
+            self.push_text(&mut row, &rest[..start], context);
+            let tag = &rest[start + 1..start + length];
+            let name = tag
+                .trim_start_matches('/')
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            let closes = tag.starts_with('/');
+            if name.eq_ignore_ascii_case("summary") {
+                handled = true;
+                self.open = (!closes).then_some(false);
+            } else if name.eq_ignore_ascii_case("details") {
+                handled = true;
+            } else if self.open.is_none() {
+                // The formatting inside a summary is dropped; other HTML stays as written.
+                row.push(INLINE_TEXT, &rest[start..=start + length], context);
+            }
+            rest = &rest[start + length + 1..];
+        }
+        row.trim_end();
+        handled.then_some(row.spans)
+    }
+
+    fn push_text(&mut self, row: &mut Styled, text: &str, context: &MarkdownInlineContext<'_>) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(marked) = &mut self.open else {
+            row.push(INLINE_TEXT, text, context);
+            return;
+        };
+        if !std::mem::replace(marked, true) {
+            row.decoration(context.renderer.style.marker, "▾ ");
+        }
+        row.push(INLINE_TEXT | INLINE_BOLD, text, context);
+    }
 }
 
 fn render_literal_html(mut rest: &str, source: &MarkdownText<'_>) -> Row {
@@ -860,6 +956,19 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
             continue;
         }
 
+        // An HTML link reads like any other, and the anchor of a section shows nothing.
+        if context.renderer.options.static_page
+            && let Some((length, href, label)) = parse_html_link(rest)
+        {
+            match href {
+                Some(href) => render_link(&mut rendered, label, href, style, context),
+                None => rendered.extend(render_inline(label, style, context)),
+            }
+            cursor += length;
+            drop_leading_space = false;
+            continue;
+        }
+
         if rest.starts_with('<')
             && let Some(end) = rest.find('>')
         {
@@ -954,9 +1063,26 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
             && let Some((end, label_start, label_end, href)) = parse_markdown_link(text, cursor)
         {
             let label = &text[label_start..label_end];
-            let rendered_label = render_inline(label, style | INLINE_LINK, context);
-            push_inline_link(&mut rendered, rendered_label, label, &href, style, context);
+            render_link(&mut rendered, label, &href, style, context);
             cursor = end;
+            drop_leading_space = false;
+            continue;
+        }
+
+        // A footnote keeps the mark that its text further down starts with.
+        if rest.starts_with("[^")
+            && let Some(end) = rest.find(']')
+            && context
+                .references
+                .contains_key(&normalize_reference_label(&rest[1..end]))
+        {
+            rendered.push_source(
+                style | INLINE_LINK_URL,
+                &format!("[{}]", &rest[2..end]),
+                &rest[..=end],
+                context,
+            );
+            cursor += end + 1;
             drop_leading_space = false;
             continue;
         }
@@ -968,17 +1094,10 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
             && let Some(reference) = context
                 .references
                 .get(&normalize_reference_label(&reference))
+                .filter(|reference| !reference.destination.is_empty())
         {
             let label = &text[label_start..label_end];
-            let rendered_label = render_inline(label, style | INLINE_LINK, context);
-            push_inline_link(
-                &mut rendered,
-                rendered_label,
-                label,
-                &reference.destination,
-                style,
-                context,
-            );
+            render_link(&mut rendered, label, &reference.destination, style, context);
             cursor = end;
             drop_leading_space = false;
             continue;
