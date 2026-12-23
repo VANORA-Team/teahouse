@@ -53,7 +53,7 @@ impl EventSource for TerminalInput {
         // A stopped reader leaves waiting input to whatever takes the terminal over (an editor, a
         // suspended shell), so it checks again between the wait and the read.
         if crossterm::event::poll(timeout)? && !self.stopped() {
-            crossterm::event::read().map(Some)
+            super::read_event().map(Some)
         } else {
             Ok(None)
         }
@@ -105,8 +105,10 @@ pub(super) fn fold_key_paste(
 
 /// The character a key press types into a paste: its character, a line break for Enter, a tab
 /// for Tab. A key held with Ctrl, Alt or a platform modifier is a shortcut and types none; AltGr,
-/// which Windows reports as Ctrl+Alt, types the character of the layout. The console types the
-/// line feed of a clipboard as Ctrl+Enter, so Enter keeps its line break with Ctrl or Shift.
+/// which Windows reports as Ctrl+Alt, types the character of the layout. The console can type a
+/// paste with another layout than the window has, so Ctrl+Alt is AltGr here even where
+/// [`super::read_event`] left it as a shortcut. The console types the line feed of a clipboard as
+/// Ctrl+Enter, so Enter keeps its line break with Ctrl or Shift.
 fn pasted_character(event: &Event) -> Option<char> {
     let Event::Key(key) = event else {
         return None;

@@ -40,6 +40,8 @@ use crate::{
     main_screen::{MainScreenRenderer, buffer_to_lines},
 };
 
+#[cfg(any(windows, test))]
+mod alt_gr;
 mod key_paste;
 
 use key_paste::EventSource;
@@ -1145,6 +1147,19 @@ type ReaderParts = (
 
 #[cfg(test)]
 type ReaderSpawner = Arc<dyn Fn(Arc<AtomicBool>) -> ReaderParts + Send + Sync>;
+
+/// Waits for the next terminal event, for a screen that reads its input without
+/// [`TerminalEvents`].
+///
+/// Windows reports AltGr as Ctrl+Alt. A character typed with it arrives without these modifiers,
+/// here and from [`TerminalEvents`], so every consumer takes it as text. A Ctrl+Alt shortcut keeps
+/// them.
+pub fn read_event() -> io::Result<Event> {
+    let event = crossterm::event::read()?;
+    #[cfg(windows)]
+    let event = alt_gr::as_text(event, alt_gr::types);
+    Ok(event)
+}
 
 /// The terminal reader wakes the application without polling its render loop.
 pub struct TerminalEvents {

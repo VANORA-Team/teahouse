@@ -388,6 +388,10 @@ let status = Widget::reactive(move || {
   key per character. `TerminalEvents` folds a run of text keys that arrive faster
   than a person types back into the paste, so its line breaks never reach the
   application as Enter presses. A key typed by hand is delivered unchanged.
+- Windows reports AltGr as Ctrl+Alt. `TerminalEvents` asks the keyboard layout and
+  delivers a character typed with AltGr without these modifiers; a Ctrl+Alt
+  shortcut keeps them. A screen that reads its input on its own gets the same
+  events from `terminal_io::read_event`.
 - Render with `TerminalRuntime::draw`. Its callback gets a normal Ratatui frame,
   regardless of which screen owns the output. The runtime serializes writes with
   session restoration and sends fullscreen frame effects after the cells, inside
