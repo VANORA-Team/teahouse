@@ -249,6 +249,13 @@ pub trait MarkdownExtensions {
     ) -> Option<Vec<ParagraphSegment<'a>>> {
         None
     }
+
+    /// Resolve a link destination to a supported target URL, such as turning a host-resolved
+    /// relative path into a local `file://` URL. Returning `None` falls back to
+    /// [`terminal_hyperlink_target`].
+    fn resolve_link(&self, _href: &str) -> Option<String> {
+        None
+    }
 }
 
 struct NoExtensions;

@@ -198,9 +198,29 @@ pub fn terminal_hyperlink_target(href: &str) -> Option<&str> {
         return Some(href);
     }
     if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && target.starts_with("//")
+        && target
+            .strip_prefix("//")
+            .is_some_and(|rest| !rest.is_empty())
     {
         return Some(href);
+    }
+    if scheme.eq_ignore_ascii_case("file")
+        && let Some(rest) = target.strip_prefix("//")
+    {
+        let path = if rest.starts_with('/') {
+            rest
+        } else if rest
+            .get(.."localhost/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+        {
+            &rest["localhost".len()..]
+        } else {
+            return None;
+        };
+        // Reject UNC/remote share smuggling such as `file:////evil/share` or `file:///\\evil\share`.
+        if !path.starts_with("//") && !path.starts_with("/\\") {
+            return Some(href);
+        }
     }
     None
 }

@@ -113,6 +113,18 @@ pub(super) fn collect_markdown_references(
     definitions
 }
 
+fn resolved_link_target<'a>(
+    href: &'a str,
+    context: &MarkdownInlineContext<'_>,
+) -> Option<Cow<'a, str>> {
+    if let Some(target) = terminal_hyperlink_target(href) {
+        return Some(Cow::Borrowed(target));
+    }
+    let resolved = context.renderer.extensions.resolve_link(href)?;
+    terminal_hyperlink_target(&resolved)?;
+    Some(Cow::Owned(resolved))
+}
+
 /// Render the link `label` to `href`, with its destination if the reader needs it.
 pub(super) fn render_link(
     output: &mut Styled,
@@ -122,9 +134,18 @@ pub(super) fn render_link(
     context: &MarkdownInlineContext<'_>,
 ) {
     let options = context.renderer.options;
-    if !options.static_page || terminal_hyperlink_target(href).is_some() {
+    let resolved = resolved_link_target(href, context);
+    if !options.static_page || resolved.is_some() {
         let rendered_label = render::render_inline(label, style | INLINE_LINK, context);
-        push_inline_link(output, rendered_label, label, href, style, context);
+        push_inline_link(
+            output,
+            rendered_label,
+            label,
+            href,
+            resolved.as_deref(),
+            style,
+            context,
+        );
         return;
     }
     // Nothing opens this destination, so the label must not look like a link. It names the place
@@ -194,11 +215,13 @@ pub(super) fn push_inline_link(
     rendered_label: Styled,
     label: &str,
     href: &str,
+    target: Option<&str>,
     style: u16,
     context: &MarkdownInlineContext<'_>,
 ) {
     let mut rendered_label = rendered_label;
-    if let Some(target) = terminal_hyperlink_target(href) {
+    let resolved = target.or_else(|| terminal_hyperlink_target(href));
+    if let Some(target) = resolved {
         let link: std::sync::Arc<str> = target.into();
         for span in &mut rendered_label.spans {
             span.link = Some(link.clone());
@@ -207,12 +230,20 @@ pub(super) fn push_inline_link(
     output.extend(rendered_label);
     let comparable_href = href.strip_prefix("mailto:").unwrap_or(href);
     if context.renderer.options.show_link_destination
-        && (!context.renderer.options.hyperlinks || terminal_hyperlink_target(href).is_none())
+        && (!context.renderer.options.hyperlinks || resolved.is_none())
         && label != href
         && label != comparable_href
     {
         output.push(style, " (", context);
-        output.push(style | INLINE_LINK_URL, href, context);
+        let mut destination = Styled::default();
+        destination.push(style | INLINE_LINK_URL, href, context);
+        if let Some(target) = resolved {
+            let link: std::sync::Arc<str> = target.into();
+            for span in &mut destination.spans {
+                span.link = Some(link.clone());
+            }
+        }
+        output.extend(destination);
         output.push(style, ")", context);
     }
 }

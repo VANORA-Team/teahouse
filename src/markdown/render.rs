@@ -950,7 +950,15 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
             && let Some((end, label, href)) = parse_markdown_autolink(text, cursor)
         {
             let rendered_label = render_inline(label, style | INLINE_LINK, context);
-            push_inline_link(&mut rendered, rendered_label, label, &href, style, context);
+            push_inline_link(
+                &mut rendered,
+                rendered_label,
+                label,
+                &href,
+                None,
+                style,
+                context,
+            );
             cursor = end;
             drop_leading_space = false;
             continue;
@@ -1108,7 +1116,15 @@ pub(super) fn render_inline(text: &str, style: u16, context: &MarkdownInlineCont
         {
             let mut rendered_label = Styled::default();
             rendered_label.push(style | INLINE_LINK, label, context);
-            push_inline_link(&mut rendered, rendered_label, label, &href, style, context);
+            push_inline_link(
+                &mut rendered,
+                rendered_label,
+                label,
+                &href,
+                None,
+                style,
+                context,
+            );
             cursor = end;
             drop_leading_space = false;
             continue;

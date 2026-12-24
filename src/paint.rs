@@ -212,35 +212,7 @@ fn is_safe_osc8_link(link: &Osc8Link, label: &str, close: &str) -> bool {
 /// Only emit terminal hyperlinks for schemes that cannot launch arbitrary
 /// desktop handlers or reach remote file/UNC shares when clicked.
 fn is_safe_osc8_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(char::is_control) {
-        return false;
-    }
-    if let Some(rest) =
-        strip_ascii_prefix(url, "https://").or_else(|| strip_ascii_prefix(url, "http://"))
-    {
-        return !rest.is_empty();
-    }
-    if let Some(rest) = strip_ascii_prefix(url, "mailto:") {
-        return !rest.is_empty();
-    }
-    if let Some(rest) = strip_ascii_prefix(url, "file://") {
-        let path = if rest.starts_with('/') {
-            rest
-        } else if strip_ascii_prefix(rest, "localhost/").is_some() {
-            &rest["localhost".len()..]
-        } else {
-            return false;
-        };
-        // Reject UNC/remote share smuggling such as `file:////evil/share` or `file:///\\evil\share`.
-        return !path.starts_with("//") && !path.starts_with("/\\");
-    }
-    false
-}
-
-fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = text.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &text[prefix.len()..])
+    crate::text::terminal_hyperlink_target(url).is_some()
 }
 
 fn cell_mut(buffer: &mut Buffer, row: u16, column: u16) -> Option<&mut Cell> {

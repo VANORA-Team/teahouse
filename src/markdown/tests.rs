@@ -147,6 +147,49 @@ fn a_static_page_names_the_targets_it_cannot_open() {
 }
 
 #[test]
+fn static_page_links_safe_local_files_and_host_resolved_paths() {
+    struct Resolver;
+    impl MarkdownExtensions for Resolver {
+        fn resolve_link(&self, href: &str) -> Option<String> {
+            (href == "src/lib.rs").then(|| "file:///work/src/lib.rs".to_owned())
+        }
+    }
+
+    let style = MarkdownStyle::default();
+    let options = MarkdownOptions {
+        static_page: true,
+        show_link_destination: true,
+        hyperlinks: true,
+        ..MarkdownOptions::default()
+    };
+    let renderer = MarkdownRenderer {
+        style: &style,
+        options,
+        fences: &Plain,
+        extensions: &Resolver,
+    };
+    let source = "[readme](file:///work/README.md#L10), [remote](file://evil.com/share/x), \
+         [lib](src/lib.rs) and [missing](src/other.rs)\n";
+    let rendered = renderer.render(source, 200);
+    assert_eq!(
+        rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["readme, remote (file://evil.com/share/x), lib and missing (src/other.rs)"]
+    );
+    assert_eq!(
+        rendered
+            .links
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect::<Vec<_>>(),
+        ["file:///work/README.md#L10", "file:///work/src/lib.rs"]
+    );
+}
+
+#[test]
 fn definitions_inside_fences_do_not_resolve_external_links() {
     let style = MarkdownStyle::default();
     let rendered = render(
