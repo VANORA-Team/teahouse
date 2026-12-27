@@ -10,10 +10,7 @@
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -33,26 +30,23 @@ pub(super) trait EventSource {
 }
 
 /// Crossterm's terminal input, read until the reader is asked to stop.
-pub(super) struct TerminalInput {
-    stop: Arc<AtomicBool>,
+struct TerminalInput<'a> {
+    stop: &'a AtomicBool,
 }
 
-impl TerminalInput {
-    pub(super) fn new(stop: Arc<AtomicBool>) -> Self {
-        Self { stop }
-    }
-
-    /// Whether the reader was asked to stop.
-    pub(super) fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
+pub(super) fn terminal_input(stop: &AtomicBool) -> impl EventSource {
+    let input = TerminalInput { stop };
+    #[cfg(windows)]
+    let input =
+        super::windows_input::ConsoleInput::new(input, super::windows_input::restore_record_input);
+    input
 }
 
-impl EventSource for TerminalInput {
+impl EventSource for TerminalInput<'_> {
     fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
         // A stopped reader leaves waiting input to whatever takes the terminal over (an editor, a
         // suspended shell), so it checks again between the wait and the read.
-        if crossterm::event::poll(timeout)? && !self.stopped() {
+        if crossterm::event::poll(timeout)? && !self.stop.load(Ordering::Acquire) {
             super::read_event().map(Some)
         } else {
             Ok(None)
@@ -151,18 +145,13 @@ mod tests {
     struct Script(VecDeque<(Event, bool)>);
 
     impl EventSource for Script {
-        fn next_event(&mut self, _timeout: Duration) -> io::Result<Option<Event>> {
+        fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
             match self.0.front() {
-                Some((_, true)) => Ok(self.0.pop_front().map(|(event, _)| event)),
+                Some((_, ready)) if *ready || timeout == Duration::MAX => {
+                    Ok(self.0.pop_front().map(|(event, _)| event))
+                }
                 _ => Ok(None),
             }
-        }
-    }
-
-    impl Script {
-        /// Takes the next event, the way the reader's blocking wait does after a run ended.
-        fn wait(&mut self) -> Option<Event> {
-            self.0.pop_front().map(|(event, _)| event)
         }
     }
 
@@ -200,10 +189,13 @@ mod tests {
     }
 
     /// Runs the reader's loop over `script` and returns everything it delivered.
-    fn deliver(mut script: Script) -> Vec<Event> {
+    fn deliver(mut script: impl EventSource) -> Vec<Event> {
         let mut delivered = Vec::new();
         let mut pending = None;
-        while let Some(event) = pending.take().or_else(|| script.wait()) {
+        while let Some(event) = pending
+            .take()
+            .or_else(|| script.next_event(Duration::MAX).unwrap())
+        {
             let (events, ended_by) = fold_key_paste(&mut script, event);
             delivered.extend(events);
             pending = ended_by;
@@ -223,6 +215,36 @@ mod tests {
             delivered,
             [Event::Paste("Fix this\n\tand That\n\n".to_owned())],
             "every Enter stays a line break of the paste, the trailing one included"
+        );
+    }
+
+    #[test]
+    fn queued_console_reports_do_not_enter_a_paste_or_swallow_backspace() {
+        // ConPTY writes raw VT bytes as unmodified key presses. Crossterm drops their ESC,
+        // unlike the press/release pairs a console paste produces.
+        let raw = |ch| press(KeyCode::Char(ch), KeyModifiers::NONE);
+        let mut script = waiting("a[<35;56;21M".chars().map(raw).collect());
+        // A nonblocking read can consume just the second ESC, with '[' still waiting.
+        script.0.push_back((raw('['), false));
+        script.0.extend(
+            "<65;56;21M[<0;4;2mb[<x\u{7f}"
+                .chars()
+                .map(|ch| (raw(ch), true)),
+        );
+        script.0.extend(waiting(console_keys("[<35;56;21M")).0);
+        let mut vt_enabled = true;
+        let input = super::super::windows_input::ConsoleInput::new(script, || {
+            std::mem::take(&mut vt_enabled)
+        });
+        let delivered = deliver(input);
+        assert_eq!(
+            delivered,
+            [
+                raw('a'),
+                Event::Paste("b[<x".to_owned()),
+                press(KeyCode::Backspace, KeyModifiers::NONE),
+                Event::Paste("[<35;56;21M".to_owned()),
+            ]
         );
     }
 

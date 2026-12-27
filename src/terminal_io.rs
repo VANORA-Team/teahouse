@@ -43,6 +43,8 @@ use crate::{
 #[cfg(any(windows, test))]
 mod alt_gr;
 mod key_paste;
+#[cfg(any(windows, test))]
+mod windows_input;
 
 use key_paste::EventSource;
 
@@ -1178,14 +1180,14 @@ impl TerminalEvents {
         let (tx, rx) = std::sync::mpsc::channel();
         let (wake_tx, wake) = tokio::sync::mpsc::unbounded_channel();
         let reader = thread::spawn(move || {
-            let mut input = key_paste::TerminalInput::new(stop);
+            let mut input = key_paste::terminal_input(&stop);
             // The event that ended a run of pasted keys, still to be delivered. It goes out before
             // the reader stops, so a suspend never drops an event the reader already took.
             let mut pending = None;
             loop {
                 let event = match pending.take() {
                     Some(event) => event,
-                    None if input.stopped() => break,
+                    None if stop.load(Ordering::Acquire) => break,
                     None => match input.next_event(Duration::from_millis(50)) {
                         Ok(Some(event)) => event,
                         Ok(None) => continue,
