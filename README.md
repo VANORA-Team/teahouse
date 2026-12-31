@@ -12,7 +12,7 @@ the resolved commit.
 
 ```toml
 [dependencies]
-teahouse = { git = "https://github.com/VANORA-Team/teahouse.git", tag = "v0.1.0", version = "=0.1.0" }
+teahouse = { git = "https://github.com/VANORA-Team/teahouse.git", tag = "v0.2.0", version = "=0.2.0" }
 ```
 
 Cargo builds the library for your target. For local development, use a path
